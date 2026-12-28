@@ -13,8 +13,38 @@ namespace Park.App.Views;
 
 internal static class WorkDetailSection
 {
+    internal static TextBlock Heading(string title) => new()
+    {
+        Text = title, FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
+    };
+
+    internal static FlowWrapPanel Cards(IReadOnlyList<WorkItem> works, SourceManifest? source,
+        WorkNavigationCallbacks navigation, DiscoveryTitles titles)
+    {
+        var aspect = CoverLayoutHelper.ComputeBatchAspect(works, source?.Type, source?.Category);
+        var grid = new FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 14, Tag = aspect };
+        AppendCards(grid, works, navigation, titles);
+        grid.SizeChanged += (_, args) =>
+        {
+            var available = args.NewSize.Width;
+            if (available <= 0 || available == args.PreviousSize.Width) return;
+            var columns = CoverLayoutHelper.ComputeGridColumns(available, aspect);
+            var width = CoverLayoutHelper.ComputeFluidItemWidth(available, columns, grid.HorizontalSpacing);
+            foreach (FrameworkElement card in grid.Children) card.Width = width;
+        };
+        return grid;
+    }
+
+    private static void AppendCards(FlowWrapPanel grid, IReadOnlyList<WorkItem> works, WorkNavigationCallbacks navigation, DiscoveryTitles titles)
+    {
+        var width = grid.Children.FirstOrDefault() is FrameworkElement first ? first.Width : 186;
+        foreach (var work in works)
+            grid.Children.Add(WorkCardBuilder.CreateCard(work, navigation, width, showSource: false, aspectRatio: (double)grid.Tag, bindTitle: titles.Bind));
+    }
+
     internal static FrameworkElement Create(WorkDetail detail, SourceManifest? source, bool comments,
-        WorkNavigationCallbacks navigation, ReviewSitePage review, Func<string, string, FrameworkElement> contentLink, JsonObject? parent = null)
+        WorkNavigationCallbacks navigation, ReviewSitePage review, Func<string, string, FrameworkElement> contentLink, DiscoveryTitles titles, JsonObject? parent = null)
     {
         var panel = new StackPanel { Spacing = 8 };
         var rows = new StackPanel { Spacing = 8 };
@@ -37,6 +67,8 @@ internal static class WorkDetailSection
         bool remote = parent is null || (bool?)parent["repliesAvailable"] == true;
         string heading = parent is null ? L.Tr(comments ? "评论" : "相关作品") :
             L.Tr("查看回复 · {count}", new Dictionary<string, object?> { ["count"] = parent["replyCount"]?.ToString() ?? (inline?.Count ?? 0).ToString() });
+        var recommendations = comments ? new List<WorkItem>() :
+            detail.Related.Where(w => !AppHost.Instance.CurrentBlockEngine.IsBlocked(w)).ToList();
         var header = ParkKit.TonalButton(heading, onClick: () =>
         {
             var open = contents.Visibility == Visibility.Collapsed;
@@ -52,7 +84,13 @@ internal static class WorkDetailSection
                 else loaded = true;
             }
         });
-        panel.Children.Add(header);
+        if (comments) panel.Children.Add(header);
+        else
+        {
+            panel.Children.Add(Heading(heading));
+            contents.Visibility = Visibility.Visible;
+            if (recommendations.Count > 0) rows.Children.Add(Cards(recommendations, source, navigation, titles));
+        }
         panel.Children.Add(contents);
         sorting.SelectionChanged += (_, _) =>
         {
@@ -69,7 +107,11 @@ internal static class WorkDetailSection
             _ = Load();
         };
         panel.Unloaded += (_, _) => pending?.Cancel();
-        panel.Loaded += (_, _) => ResumeInterrupted();
+        panel.Loaded += (_, _) =>
+        {
+            if (!comments && !loaded && interrupted is null) _ = Load();
+            else ResumeInterrupted();
+        };
         return panel;
 
         void ResumeInterrupted()
@@ -81,9 +123,9 @@ internal static class WorkDetailSection
 
         FrameworkElement CommentWithReplies(JsonObject row)
         {
-            var comment = Comment(row, source, contentLink);
+            var comment = Comment(row, source, contentLink, titles);
             if ((bool?)row["repliesAvailable"] == true || row["replies"] is JsonArray { Count: > 0 })
-                comment.Children.Add(Create(detail, source, true, navigation, review, contentLink, row));
+                comment.Children.Add(Create(detail, source, true, navigation, review, contentLink, titles, row));
             return comment;
         }
 
@@ -100,7 +142,8 @@ internal static class WorkDetailSection
                 var result = await AppHost.Instance.Sources.ReadDetailSectionAsync(detail, comments, requestedPage, refresh ? null : cursor, active.Token, review, sort, (string?)parent?["id"]);
                 active.Token.ThrowIfCancellationRequested();
                 var replace = refresh || result.Reset;
-                var ids = new HashSet<string>(replace ? initial : seen, StringComparer.Ordinal);
+                var ids = new HashSet<string>(replace ? Enumerable.Empty<string>() : seen, StringComparer.Ordinal);
+                var incoming = new List<WorkItem>();
                 var added = new List<UIElement>();
                 var fresh = false;
                 foreach (var row in result.Items)
@@ -110,14 +153,23 @@ internal static class WorkDetailSection
                     if (comments) added.Add(CommentWithReplies(row));
                     else
                     {
-                        var work = WorkItem.FromJson(detail.Item.Source, row, detail.Item.MediaKind);
-                        if (!AppHost.Instance.CurrentBlockEngine.IsBlocked(work)) added.Add(WorkCardBuilder.CreateListRow(work, navigation));
+                        var work = WorkItem.FromJson(detail.Item.Source, row, source?.Type);
+                        if (!AppHost.Instance.CurrentBlockEngine.IsBlocked(work)) incoming.Add(work);
                     }
                 }
                 var more = result.HasNext && (fresh || requestedPage == 1);
                 var nextPage = checked(result.Page + 1);
-                if (replace) rows.Children.Clear();
-                foreach (var row in added) rows.Children.Add(row);
+                if (comments)
+                {
+                    if (replace) rows.Children.Clear();
+                    foreach (var row in added) rows.Children.Add(row);
+                }
+                else
+                {
+                    if (replace) rows.Children.Clear();
+                    if (rows.Children.FirstOrDefault() is FlowWrapPanel grid) AppendCards(grid, incoming, navigation, titles);
+                    else if (incoming.Count > 0) rows.Children.Add(Cards(incoming, source, navigation, titles));
+                }
                 if (result.Sorts is { Count: > 0 } options && parent is null)
                 {
                     buildingSorts = true;
@@ -141,7 +193,7 @@ internal static class WorkDetailSection
                 loaded = true;
                 actions.Children.Clear();
                 if (more) actions.Children.Add(ParkKit.TonalButton(L.Tr("加载更多"), onClick: () => _ = Load()));
-                else if (rows.Children.Count == 0 && !initial.Any())
+                else if (rows.Children.Count == 0)
                     actions.Children.Add(new TextBlock { Text = L.Tr(comments ? "暂无评论" : "暂无内容") });
                 if (comments && remote) actions.Children.Add(ParkKit.TonalButton(L.Tr("刷新"), onClick: () => _ = Load(true)));
             }
@@ -166,7 +218,7 @@ internal static class WorkDetailSection
         }
     }
 
-    private static StackPanel Comment(JsonObject row, SourceManifest? source, Func<string, string, FrameworkElement> contentLink)
+    private static StackPanel Comment(JsonObject row, SourceManifest? source, Func<string, string, FrameworkElement> contentLink, DiscoveryTitles titles)
     {
         if (row["body"] is not JsonArray body) throw new FormatException();
         var view = new StackPanel { Spacing = 4 };
@@ -215,7 +267,11 @@ internal static class WorkDetailSection
                     if ((string?)part["type"] == "link" && !string.IsNullOrEmpty(address))
                         content.Children.Add(contentLink(address, preview));
                     else
-                        content.Children.Add(new TextBlock { Text = preview, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                    {
+                        var block = new TextBlock { Text = preview, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                        if (!string.IsNullOrWhiteSpace(text)) titles.BindText(block);
+                        content.Children.Add(block);
+                    }
                 }
                 remaining -= text?.Length ?? 0;
             }

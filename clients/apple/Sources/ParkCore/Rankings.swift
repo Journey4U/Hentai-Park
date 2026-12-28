@@ -19,8 +19,10 @@ public struct SiteChart: Sendable, Identifiable {
     }
   }
 
+  public var opensWork: Bool { kind == "work" && !(feed ?? "").isEmpty }
+
   public func workID(for row: SiteWork) -> String? {
-    guard kind == "work", let feed, !feed.isEmpty, site.detail else { return nil }
+    guard opensWork, site.detail else { return nil }
     return (row.listingField("workId") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? row.id
   }
 }
@@ -31,6 +33,11 @@ extension SiteWork {
     return keyword.flatMap { $0.isEmpty ? nil : $0 } ?? title
   }
   public var rankingPosition: Int? { listingField("rank") as? Int }
+  public var rankingKind: String? { listingField("kind") as? String }
+  public var rankingWorkCount: Int? {
+    guard let count = listingField("workCount") as? Int, count >= 0 else { return nil }
+    return count
+  }
   public var rankingLink: URL? {
     guard let link = listingField("url") as? String, let url = URL(string: link),
           url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else { return nil }
@@ -75,12 +82,36 @@ public struct ChartSettings: Codable, Sendable {
   }
 }
 
-private struct ChartPreferences: Decodable, Sendable { let rankingSelection: ChartSettings? }
+private struct ChartPreferences: Decodable, Sendable {
+  let rankingSelection: ChartSettings?
+  let domainOrder: [String]?
+}
 private let chartWriteLock = NSLock()
 
 extension ProgressSession {
   public func chartSettings() async throws -> ChartSettings {
     try await preferences(ChartPreferences.self).rankingSelection ?? ChartSettings()
+  }
+
+  public func chartDomainOrder() async throws -> [String] {
+    let order = try await preferences(ChartPreferences.self).domainOrder ?? []
+    return discoveryDomains(order: order, dimension: "all", media: "all")
+  }
+
+  public func rememberChartConfig(category: String, searchSite: String? = nil, detailSite: String? = nil) async throws -> ChartSettings {
+    let file = directory.appendingPathComponent("park/settings.json")
+    return try await run { store, _ in
+      chartWriteLock.lock()
+      defer { chartWriteLock.unlock() }
+      var settings: ChartSettings
+      do { settings = try JSONDecoder().decode(ChartPreferences.self, from: Data(contentsOf: file)).rankingSelection ?? ChartSettings() }
+      catch let error as CocoaError where error.code == .fileReadNoSuchFile { settings = ChartSettings() }
+      if let searchSite { var map = settings.searchSources ?? [:]; map[category] = searchSite; settings.searchSources = map }
+      if let detailSite { var map = settings.detailSources ?? [:]; map[category] = detailSite.isEmpty ? nil : detailSite; settings.detailSources = map }
+      let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+      try store.savePreference(name: "rankingSelection", json: json)
+      return settings
+    }
   }
 
   public func rememberChart(_ board: SiteChart, values: [String: PluginOptionValue]? = nil,
@@ -128,7 +159,9 @@ extension ProgressSession {
                                   kind: kind, metric: metric, feed: row["feed"] as? String, domains: manifest["domains"] as? [String] ?? [], declared: options, copy: copy))
         }
       }
-      return charts
+      let commercial = charts.filter { $0.section == "market" }
+      let community = charts.filter { $0.section != "market" }
+      return commercial + community
     }
   }
 
@@ -140,14 +173,14 @@ extension ProgressSession {
   }
 
   public func chartPage(_ library: SourceLibrary, chart: SiteChart, page: Int, offset: Int, cursor: String?,
-                        values: [String: PluginOptionValue], confirmation: ManualRead? = nil) async throws -> SiteWorkPage {
+                        values: [String: PluginOptionValue], confirmation: ManualRead? = nil, revealBlocked: Bool = false) async throws -> SiteWorkPage {
     var request: [String: Any] = ["page": page, "offset": offset,
       "options": try JSONSerialization.jsonObject(with: JSONEncoder().encode(values))]
     request["cursor"] = cursor
     let data = try JSONSerialization.data(withJSONObject: [chart.key, request])
     let raw = try await siteRead(library, site: chart.site.key, method: .ranking,
                                  arguments: String(decoding: data, as: UTF8.self), confirmation: confirmation)
-    return try await decodeSitePage(raw, source: chart.site.key, cursor: cursor)
+    return try await decodeSitePage(raw, source: chart.site.key, cursor: cursor, revealBlocked: revealBlocked)
   }
 }
 
@@ -169,6 +202,37 @@ extension SiteWork {
 public struct ChartReference: Decodable, Sendable, Identifiable {
   public let id, title: String
   public let code, description: String?
+  public let tags: [String]
+  public fileprivate(set) var originalURL:URL?
+  public let imageURLs:[URL]
+  fileprivate let requestedURL:URL?
+  private enum Keys:String,CodingKey{case id,title,code,description,url,images,tags}
+  private struct Image:Decodable{
+    let value:String
+    private enum Keys:String,CodingKey{case url}
+    init(from decoder:Decoder)throws{
+      if let single=try? decoder.singleValueContainer().decode(String.self){value=single}
+      else{value=try decoder.container(keyedBy:Keys.self).decode(String.self,forKey:.url)}
+    }
+  }
+  fileprivate static func web(_ raw:String)throws->URL{
+    guard raw.utf8.count<=16384,!raw.contains("\\"),!raw.unicodeScalars.contains(where:{CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)}),
+          let c=URLComponents(string:raw),c.scheme=="https",c.user==nil,c.password==nil,c.port==nil,let host=c.host?.lowercased(),
+          host.utf8.count<=253,host.range(of:#"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$"#,options:.regularExpression) != nil,
+          !host.hasSuffix(".local"),!host.hasSuffix(".localhost"),let url=c.url else{throw SiteReadError.malformed}
+    return url
+  }
+  public init(from decoder:Decoder)throws{
+    let c=try decoder.container(keyedBy:Keys.self)
+    id=try c.decode(String.self,forKey:.id);title=try c.decode(String.self,forKey:.title)
+    code=try c.decodeIfPresent(String.self,forKey:.code);description=try c.decodeIfPresent(String.self,forKey:.description)
+    tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    let origin=try c.decodeIfPresent(String.self,forKey:.url) ?? ""
+    requestedURL=origin.isEmpty ? nil : try Self.web(origin);originalURL=nil
+    let rows=try c.decodeIfPresent([Image].self,forKey:.images) ?? []
+    guard rows.count<=100 else{throw SiteReadError.malformed}
+    var seen=Set<URL>();imageURLs=try rows.map{try Self.web($0.value)}.filter{seen.insert($0).inserted}
+  }
   public func matches(_ row: SiteWork) -> Bool {
     let name = normalizedChartIdentity(title), keyword = normalizedChartIdentity(row.rankingKeyword)
     return (!name.isEmpty && name == normalizedChartIdentity(row.title)) ||
@@ -178,9 +242,13 @@ public struct ChartReference: Decodable, Sendable, Identifiable {
 
 extension ProgressSession {
   public func chartDetailSites(_ library: SourceLibrary, chart: SiteChart, charts: [SiteChart]) async throws -> [InstalledSite] {
+    try await chartDetailSites(library, category: chart.category, origin: chart.site.key, charts: charts)
+  }
+
+  public func chartDetailSites(_ library: SourceLibrary, category: String, origin: String?, charts: [SiteChart]) async throws -> [InstalledSite] {
     try await installedSites(library).filter { site in
-      (site.category == chart.category || charts.contains { $0.site.key == site.key && $0.category == chart.category }) &&
-        ((site.metadataDetail && (site.key == chart.site.key || site.metadataSearch)) ||
+      (site.category == category || charts.contains { $0.site.key == site.key && $0.category == category }) &&
+        ((site.metadataDetail && (site.key == origin || site.metadataSearch)) ||
           (site.rankingOnly != true && site.search == true && site.detail))
     }
   }
@@ -213,8 +281,60 @@ extension ProgressSession {
     let data = try JSONSerialization.data(withJSONObject: args)
     let raw = try await siteRead(library, site: site.key, method: .metadataDetail,
                                  arguments: String(decoding: data, as: UTF8.self), confirmation: confirmation)
-    let item = try JSONDecoder().decode(ChartReference.self, from: Data(raw.utf8))
+    var item = try JSONDecoder().decode(ChartReference.self, from: Data(raw.utf8))
     guard item.id == referenceID else { throw SiteReadError.malformed }
+    if let url=item.requestedURL {
+      let root=directory
+      let manifest=try await run{_,r in try library.service(directory:root,request:r).sourceManifest(source:site.key,request:r)}
+      guard let obj=try JSONSerialization.jsonObject(with:Data(manifest.utf8)) as? [String:Any],let domains=obj["domains"] as? [String],let host=url.host?.lowercased(),
+            domains.contains(where:{let d=$0.lowercased();return !d.isEmpty && (host==d || host.hasSuffix("."+d))}) else{throw SiteReadError.malformed}
+      item.originalURL=url
+    }
     return item
+  }
+  public func referenceMagnets(_ library:SourceLibrary,site:InstalledSite,referenceID:String,confirmation:ManualRead?=nil)async throws->[ChartReferenceMagnet]{
+    guard site.metadataMagnets,!referenceID.isEmpty else{throw SiteReadError.malformed}
+    let args=String(decoding:try JSONEncoder().encode([referenceID]),as:UTF8.self)
+    let raw=try await siteRead(library,site:site.key,method:.metadataMagnets,arguments:args,confirmation:confirmation)
+    return try ChartReferenceMagnet.parse(raw)
+  }
+}
+public struct ChartReferenceMagnet:Identifiable,Sendable{
+  public let id,name:String
+  public let url:URL
+  public let info:String,tags:[String]
+  static func parse(_ raw:String)throws->[Self]{
+    guard let rows=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [[String:Any]],rows.count<=500 else{throw SiteReadError.malformed}
+    func text(_ obj:Any?,required:Bool=false,max:Int=4096)throws->String{
+      if !required && (obj==nil || obj is NSNull){return ""}
+      guard let s=obj as? String,s.utf8.count<=max,!s.unicodeScalars.contains(where:{CharacterSet.controlCharacters.contains($0) && $0.value != 10 && $0.value != 9 && $0.value != 13}) else{throw SiteReadError.malformed}
+      let v=s.trimmingCharacters(in:.whitespacesAndNewlines);guard !required || !v.isEmpty else{throw SiteReadError.malformed};return v
+    }
+    var seen=Set<String>(),result:[Self]=[]
+    for row in rows {
+      let uri=try text(row["url"],required:true,max:16384),name=try text(row["name"],required:true)
+      guard uri.lowercased().hasPrefix("magnet:?"),!uri.unicodeScalars.contains(where:{CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)}),let c=URLComponents(string:uri),c.fragment==nil,let url=c.url else{throw SiteReadError.malformed}
+      let topics=(c.queryItems ?? []).filter{$0.name=="xt"}
+      guard topics.count==1,let xt=topics.first?.value?.uppercased(),xt.hasPrefix("URN:BTIH:") else{throw SiteReadError.malformed}
+      let value=String(xt.dropFirst(9)),id:String
+      if value.count==40,value.utf8.allSatisfy({(48...57).contains($0)||(65...70).contains($0)}){id=value}
+      else{
+        let alphabet=Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".utf8)
+        guard value.utf8.count==32 else{throw SiteReadError.malformed}
+        var buffer:UInt32=0,bits=0,hex=""
+        for byte in value.utf8{
+          guard let pos=alphabet.firstIndex(of:byte) else{throw SiteReadError.malformed}
+          buffer=(buffer &<< 5)|UInt32(pos);bits+=5
+          if bits>=8{bits-=8;hex+=String(format:"%02X",(buffer>>bits)&255)}
+        }
+        id=hex
+      }
+      let info=try ["size","date"].map{try text(row[$0])}.filter{!$0.isEmpty}.joined(separator:" · ")
+      let rawTags=row["tags"] ?? NSNull();guard rawTags is NSNull || rawTags is [Any] else{throw SiteReadError.malformed}
+      let values=rawTags as? [Any] ?? [];guard values.count<=100 else{throw SiteReadError.malformed}
+      let tags=try values.map{try text($0,required:true)}
+      if seen.insert(id).inserted {result.append(Self(id:id,name:name,url:url,info:info,tags:tags))}
+    }
+    return result
   }
 }

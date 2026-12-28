@@ -23,19 +23,28 @@ internal fun JSONObject.gameKey(): DownloadKey {
     return DownloadKey(item.getString("source"), item.getString("id"), getString("resourceId"), getString("channelId"))
 }
 
+internal fun JSONObject.isActiveDownload() = when (optString("status")) {
+    "queued", "running" -> true
+    else -> false
+}
+
 @Composable
 internal fun rememberGameQueue(store:ProgressStore,refresh:Int,observeTransfers:Boolean):State<Result<List<JSONObject>>?> {
     val stage by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
-    return produceState(null as Result<List<JSONObject>>?,store,refresh,DownloadChanges.revision,observeTransfers,stage) {
-        if (!stage.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return@produceState
-        do {
-            val snapshot = try { Result.success(withContext(Dispatchers.IO) { JSONArray(store.gameDownloads()).objects() }) }
-                catch(e:CancellationException){throw e} catch(e:Exception){Result.failure(e)}
-            value=snapshot
-            val active=snapshot.getOrNull().orEmpty().any { it.optString("status") in setOf("queued","running") }
-            if (!observeTransfers || !active) break
-            delay(600)
-        } while (true)
+    val started = stage.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    return produceState(null as Result<List<JSONObject>>?,store,refresh,DownloadChanges.revision,observeTransfers,started) {
+        if (!started) return@produceState
+        try {
+            val rows = withContext(Dispatchers.IO) { JSONArray(store.gameDownloads()).objects() }
+            value = Result.success(rows)
+            if (observeTransfers && rows.any { it.isActiveDownload() }) {
+                DownloadChanges.updates.collect { batch ->
+                    if (batch != null && batch.revision == DownloadChanges.revision)
+                        batch.games?.let { value = Result.success(it) }
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { value = Result.failure(e) }
     }
 }
 
@@ -59,6 +68,10 @@ internal fun GameDownloadEntry(row: JSONObject, store: ProgressStore, prefs: Rea
     val status = row.getString("status")
     var error by remember(key) { mutableStateOf<String?>(null) }
     var busy by remember(key) { mutableStateOf(false) }
+    val saver=rememberDocumentSaver { saved ->
+        if(saved!=null) android.widget.Toast.makeText(context,
+            prefs.tr(if(saved) "已保存" else "保存失败，请重试"),android.widget.Toast.LENGTH_SHORT).show()
+    }
     fun perform(action: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -90,7 +103,10 @@ internal fun GameDownloadEntry(row: JSONObject, store: ProgressStore, prefs: Rea
             val total = row.optLong("total")
             Text(prefs.tr(label) + " · " + bytes + if (total > 0) " / " + android.text.format.Formatter.formatShortFileSize(context,total) else "")
             if (row.optBoolean("missing")) Text(prefs.tr("本地文件已被删除"))
-            if (status == "failed" && !row.optBoolean("missing")) Text(prefs.tr("直链下载失败，可重试或选择网盘渠道"))
+            if (status == "failed" && !row.optBoolean("missing")) Text(
+                if (row.isNull("error")) prefs.tr("直链下载失败，可重试或选择网盘渠道")
+                else downloadFailureText(row.optString("error"), prefs)
+            )
             for ((field,name) in listOf("extractionCode" to "提取码","archivePassword" to "解压密码")) {
                 if (!row.isNull(field)) row.optString(field).takeIf(String::isNotBlank)?.let { Text(prefs.tr(name) + ": " + it) }
             }
@@ -107,10 +123,14 @@ internal fun GameDownloadEntry(row: JSONObject, store: ProgressStore, prefs: Rea
             if (status == "done") {
                 OutlinedButton(enabled = !busy, onClick = { perform {
                     val uri = withContext(Dispatchers.IO) { ExportFileProvider.grantGame(context,store,key) }
+                    saver(uri,row.getString("filename"),"application/octet-stream")
+                } }) { Text(prefs.tr("导出游戏文件")) }
+                OutlinedButton(enabled = !busy, onClick = { perform {
+                    val uri = withContext(Dispatchers.IO) { ExportFileProvider.grantGame(context,store,key) }
                     val send = Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri)).putExtra(Intent.EXTRA_STREAM,uri)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     context.startActivity(Intent.createChooser(send,null))
-                } }) { Text(prefs.tr("导出游戏文件")) }
+                } }) { Text(prefs.tr("分享")) }
                 OutlinedButton(enabled = !busy, onClick = { perform {
                     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(null,row.getString("file")))
                     android.widget.Toast.makeText(context,prefs.tr("已复制"),android.widget.Toast.LENGTH_SHORT).show()

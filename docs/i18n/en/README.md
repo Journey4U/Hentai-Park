@@ -18,15 +18,14 @@
 
 ## Download and platforms
 
-**[Download](https://github.com/twobirdsfly/Hentai-Park/releases/latest)**
-
 HentaiPark started as an app just for Android phones. **The Android phone app is still the only version I recommend for everyday use.** It’s the only one whose layout and interactions I’ve tested and fine-tuned on real devices. The Android tablet experience and every other client are still prototypes.
 
 - **Android phones and tablets** can both use the Android 7.0+ APK. Most devices take `arm64-v8a`. The tablet layout and controls are still being tried out.
 - **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
 - **Windows** has x64 and ARM64 installers and portable ZIPs.
-- **macOS** has a native client in development. The current release has no macOS download.
-- **Web** can be [self-hosted](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires HTTPS and instance credentials. Data doesn’t sync automatically across clients.
+- **macOS** 12 or later supports the universal ZIP for Apple silicon and Intel.
+- **Linux** users on Ubuntu 26.04 x86_64 can download the preview DEB or [build and install it locally](../../linux/DEVELOPMENT.md).
+- **Web** can be [self-hosted](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires an instance credential. Use HTTPS or connect over HTTP on a trusted private network. Data doesn’t sync automatically across clients.
 
 [Platforms and installation](PLATFORMS.md)
 
@@ -65,13 +64,19 @@ Configure sign-in under More → Sites and proxies under More → Network when n
 
 [View all sites, rankings and reverse image search services](SITES.md)
 
-**Third-party plugins** are published and maintained independently by their authors. Repository recommendations in this README are for reference only. Before installing a plugin or an update, decide for yourself whether it is safe to use.
+## Recommended third-party plugin repositories
+
+> **Disclaimer**: The third-party plugin repositories listed below are published and maintained independently by their respective authors and are not affiliated with HentaiPark. They are listed for reference only and are not audited, guaranteed, or endorsed by HentaiPark. HentaiPark assumes no responsibility for the security, legality, availability, or risks of using third-party plugins. Verify the source and decide for yourself whether a plugin is safe before installing or updating it.
+
+- [sucipnoto5-bit/hentaipark-thirdparty](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)
 
 <a id="faq"></a>
 
 ## Limitations and FAQ
 
-Tavern sends messages, character definitions, your persona and matching lorebook entries to your chosen OpenAI-compatible service. Charges may apply. Unencrypted library backups can contain saved characters and conversations. New Web exports exclude model connections, parameters and API keys. Older backups may contain them. Upgrading leaves keys in those files, so keep them private. See [Tavern and lorebooks](SITES.md).
+Tavern sends messages, chat history, character definitions, your persona and matching lorebook entries to your chosen AI service. Charges may apply. Incognito chats are not saved automatically, but generating a reply still sends this context. See [Tavern and lorebooks](SITES.md).
+
+Online suggestions are off by default. Enabling them may send text to sites before you submit a search. Incognito mode disables online suggestions and pauses automatic checks for subscriptions, library changes and updates.
 
 Reading, playback, comments, subscriptions and downloads vary by site. Check what the app offers for each site. Site updates may require an app upgrade.
 
@@ -79,7 +84,7 @@ Image search sends images to the selected service; local image search history is
 
 **A site will not open or content is unavailable?**
 
-Check your connection, then sign in, confirm your age or complete site verification as prompted. Some regions may require a VPN or proxy; content and access are controlled by the original site. For supported birthday checks, the app uses the fixed date 1999-12-31 only after local adult confirmation; it does not read your real birthday.
+Check your connection, then sign in, confirm your age or complete site verification as prompted. Some regions may require a VPN or proxy; content and access are controlled by the original site.
 
 **Can I send comments or live chat?**
 
@@ -87,11 +92,19 @@ Comments, replies and live chat are read-only. When a game resource site require
 
 **How do I keep favorites and progress?**
 
-Export or restore .parkbak under More → Backup. Restore merges data and excludes downloaded files. Site sign-in and confirmation state, including cookies, can be included optionally for use on another device. Expired or device-bound sessions may require verification again. Backups are unencrypted; store them securely. Online game saves are excluded from .parkbak. The separate in-game import/export covers localStorage only, not IndexedDB; exported files are unencrypted.
+Export or restore .parkbak under More → Backup. Restore merges data and excludes downloaded files. Site sign-in and confirmation state, including cookies, can be included optionally for use on another device. Expired or device-bound sessions may require verification again. Backups containing site accounts or cookies require encryption.
+
+Manual backups use password encryption by default. You can choose an unencrypted file only if it excludes credentials. It may still contain characters and chats. Automatic backups use the local encryption key. Upgrading leaves older plaintext files unchanged, so keep them private.
+
+Web backups include model connection settings and parameters by default. Exporting model API keys requires explicit selection and encryption. Native library backups exclude model keys.
+
+Online game saves are excluded from .parkbak. The separate in-game import/export covers only localStorage. It excludes IndexedDB and creates unencrypted files.
 
 **How do I report an issue?**
 
 Use Issues and include the app version, site and steps to reproduce. Redact accounts, cookies, tokens, backups and full signed URLs.
+
+**Please avoid opening issues or pull requests to add or remove plugins in this repository.** Pull requests that add or remove plugins will fail the required merge check. Bug reports and fixes for existing plugins are welcome.
 
 [Log guide](DIAGNOSTICS.md)
 

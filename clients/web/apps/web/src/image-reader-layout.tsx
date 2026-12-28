@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { acceptsReaderKey } from './reader-input.js';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { t } from './i18n.js';
 import { usePreferences, useWakeLock } from './preferences.js';
-import { buildSpreads, tapAction } from './reader-geometry.js';
+import { buildSpreads, pageAtReadingLine, tapAction } from './reader-geometry.js';
 import { ReaderOrientation } from './reader-orientation.js';
 import { ReaderTools } from './reader-tools.js';
 import { useReadingChrome } from './reading-chrome.js';
+import { onScrollIntent } from './native.js';
 import { api, type ComicReaderMode, type WorkReaderMode, type ImageTransform } from './api.js';
 import { ReaderPageActions, type SelectedReaderPage } from './reader-page-actions.js';
 import { errorMessage, useAsync, useServerVersion } from './page-ui.js';
@@ -113,10 +115,17 @@ export function ImageReaderLayout({
   const pendingTap = useRef<{ timer: number; x: number; y: number; run: () => void } | null>(null);
   const zoomAnchor = useRef<{ element: Element; x: number; y: number; fractionX: number; fractionY: number } | null>(null);
   const anchorPage = useRef<number | null>(initialPage > 0 ? initialPage : null);
+  const anchorTimer = useRef<number | undefined>(undefined);
+  const setAnchor = useCallback((index: number | null) => {
+    window.clearTimeout(anchorTimer.current);
+    anchorPage.current = index;
+    if (index !== null) anchorTimer.current = window.setTimeout(() => { anchorPage.current = null; }, 4000);
+  }, []);
   const userScrolling = useRef(false);
   const [aspects, setAspects] = useState<Record<number, number>>({});
   const [half, setHalf] = useState<'left' | 'right' | undefined>();
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set());
+  const nearViewport = useRef<ReadonlySet<number>>(visiblePages);
 
   useEffect(() => () => {
     if (pendingTap.current) window.clearTimeout(pendingTap.current.timer);
@@ -141,6 +150,7 @@ export function ImageReaderLayout({
       return;
     }
     const visible = new Set<number>();
+    nearViewport.current = visible;
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -155,14 +165,19 @@ export function ImageReaderLayout({
     figures.current.forEach((figure) => {
       if (figure) observer.observe(figure);
     });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      visible.clear();
+    };
   }, [layout, count]);
 
   save.current = onPageChange;
   current.current = page;
 
   const cover = p.readerCoverSingle === true ? 1 : 0;
-  const spreads = buildSpreads(count, aspects, layout === 'double', !!cover, layout === 'single' && p.readerSplitWide === true, rtl);
+  const spreads = useMemo(() => layout === 'scroll' ? [] :
+    buildSpreads(count, aspects, layout === 'double', !!cover, layout === 'single' && p.readerSplitWide === true, rtl),
+    [layout, count, aspects, cover, p.readerSplitWide, rtl]);
   const spreadIndex = Math.max(
     0,
     spreads.findIndex((item) => item.pages.includes(page) && (!half || item.half === half)),
@@ -175,7 +190,7 @@ export function ImageReaderLayout({
     (index: number) => {
       const value = Math.max(0, Math.min(count - 1, index));
       userScrolling.current = false;
-      anchorPage.current = layout === 'scroll' ? value : null;
+      setAnchor(layout === 'scroll' ? value : null);
       current.current = value;
       setPage(value);
       save.current?.(value);
@@ -188,7 +203,7 @@ export function ImageReaderLayout({
         viewport.current?.scrollIntoView({ block: 'nearest' });
       }
     },
-    [count, layout, p.readerAnimate],
+    [count, layout, p.readerAnimate, setAnchor],
   );
 
   const move = (direction: number) => {
@@ -205,10 +220,7 @@ export function ImageReaderLayout({
 
   useEffect(() => {
     const keyboard = (e: KeyboardEvent) => {
-      if (
-        e.defaultPrevented ||
-        (e.target instanceof Element && e.target.closest('input,textarea,select,button,a,[contenteditable="true"],dialog'))
-      ) {
+      if ((chrome.mobile && chrome.open) || !acceptsReaderKey(e, root.current)) {
         return;
       }
       if (['ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown'].includes(e.key)) {
@@ -224,7 +236,7 @@ export function ImageReaderLayout({
     };
     window.addEventListener('keydown', keyboard);
     return () => window.removeEventListener('keydown', keyboard);
-  }, [select, start, step, rtl, half, aspects, p.readerSplitWide]);
+  }, [chrome.mobile, chrome.open, layout, select, start, step, rtl, half, aspects, p.readerSplitWide]);
 
   useEffect(() => {
     if (!prefs.ready || effectiveMode !== 'vertical' || layout !== 'scroll') return;
@@ -232,19 +244,7 @@ export function ImageReaderLayout({
     const update = () => {
       frame = 0;
       if (!userScrolling.current) return;
-      const target = innerHeight * 0.35;
-      let best = -1;
-      let bestDistance = Infinity;
-      figures.current.forEach((figure, index) => {
-        if (!figure) return;
-        const r = figure.getBoundingClientRect();
-        if (r.bottom <= 0 || r.top >= innerHeight) return;
-        const distance = r.top <= target && r.bottom >= target ? 0 : Math.min(Math.abs(r.top - target), Math.abs(r.bottom - target));
-        if (distance < bestDistance) {
-          best = index;
-          bestDistance = distance;
-        }
-      });
+      const best = pageAtReadingLine(figures.current, count, nearViewport.current, innerHeight);
       if (best >= 0 && best !== current.current) {
         current.current = best;
         setPage(best);
@@ -255,7 +255,8 @@ export function ImageReaderLayout({
       if (userScrolling.current && !frame) frame = requestAnimationFrame(update);
     };
     // 图片解码、页面恢复和控件获焦也会滚动文档。只有用户滚动正文时才据此写回页码。
-    const begin = () => {
+    const begin = (event?: Event) => {
+      if (event?.target instanceof Element && event.target.closest('.mobile-reading-panel,.image-reader-pagination,dialog')) return;
       userScrolling.current = true;
       // 浏览器合成线程可以在主线程收到 wheel 前已经滚动。读取本帧的实际页面。
       schedule();
@@ -264,8 +265,7 @@ export function ImageReaderLayout({
       userScrolling.current = event.button === 1 || event.clientX >= document.documentElement.clientWidth;
     };
     const keyboard = (event: KeyboardEvent) => {
-      if (!event.defaultPrevented && ['ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)
-        && !(event.target instanceof Element && event.target.closest('input,textarea,select,button,a,[contenteditable="true"],dialog'))) begin();
+      if (acceptsReaderKey(event, root.current) && ['ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) begin();
     };
     const end = () => {
       if (frame) cancelAnimationFrame(frame);
@@ -294,7 +294,11 @@ export function ImageReaderLayout({
     const pages = figures.current[0]?.parentElement;
     if (layout !== 'scroll' || !pages) return;
     let frame = 0;
-    const release = () => { anchorPage.current = null; };
+    const release = () => {
+      setAnchor(null);
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+    };
     const restore = () => {
       frame = 0;
       const index = anchorPage.current;
@@ -307,21 +311,17 @@ export function ImageReaderLayout({
     const observer = new ResizeObserver(reflow);
     observer.observe(pages);
     pages.addEventListener('load', reflow, true);
-    window.addEventListener('wheel', release, { capture: true, passive: true });
-    window.addEventListener('pointerdown', release, true);
-    window.addEventListener('touchmove', release, { capture: true, passive: true });
-    window.addEventListener('keydown', release, true);
+    const stopListening = onScrollIntent(release);
+    setAnchor(anchorPage.current);
     reflow();
     return () => {
       observer.disconnect();
       pages.removeEventListener('load', reflow, true);
-      window.removeEventListener('wheel', release, true);
-      window.removeEventListener('pointerdown', release, true);
-      window.removeEventListener('touchmove', release, true);
-      window.removeEventListener('keydown', release, true);
+      stopListening();
+      window.clearTimeout(anchorTimer.current);
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [layout, count]);
+  }, [layout, count, setAnchor]);
 
   const changeMode = async (mode: ComicReaderMode | null) => {
     if (!selectedMode || savingMode) return;
@@ -350,7 +350,7 @@ export function ImageReaderLayout({
 
       <div className={chrome.mobile ? 'mobile-reading-panel' : ''} hidden={chrome.mobile && !chrome.open}>
         <ReaderTools title={t('阅读器控制')}>
-          <div className="reader-controls" role="toolbar" aria-label={t('阅读器控制')}>
+          <div className="reader-controls" role="group" aria-label={t('阅读器控制')}>
             <label>
               {t('阅读模式（仅本作）')}
               <select
@@ -499,7 +499,7 @@ export function ImageReaderLayout({
                 zoomAnchor.current = { element, x: e.clientX, y: e.clientY,
                   fractionX: (e.clientX - bounds.left) / bounds.width, fractionY: (e.clientY - bounds.top) / bounds.height };
               }
-              anchorPage.current = null;
+              setAnchor(null);
               userScrolling.current = false;
               setZoom((z) => (z > 1.05 ? 1 : 2));
               return;
@@ -587,7 +587,10 @@ export function ImageReaderLayout({
                 background: String(p.readerBackground),
                 gridColumn: layout === 'double' && step === 1 ? '1 / -1' : undefined,
                 overflow: spread?.half ? 'hidden' : undefined,
-                maxWidth: layout === 'single' && spread?.half ? 'calc(75dvh * ' + aspects[index]! / 2 + ')' : undefined,
+                maxWidth:
+                  layout === 'single' && spread?.half && typeof aspects[index] === 'number' && Number.isFinite(aspects[index])
+                    ? 'calc(75dvh * ' + aspects[index]! / 2 + ')'
+                    : undefined,
               }}
               data-page-index={index}
               tabIndex={0}
@@ -628,14 +631,15 @@ export function ImageReaderLayout({
 
       {/* Bottom Floating Seek Bar & Pagination */}
       <div className="reader-floating-bar image-reader-pagination">
-        <div className="reader-seek-row" style={{ direction: rtl && layout !== 'scroll' ? 'rtl' : 'ltr' }}>
+        <div className="reader-seek-row" dir={rtl && layout !== 'scroll' ? 'rtl' : 'ltr'}>
           <button
-            type="button"
+            type="button" aria-label={t('上一页')} title={t('上一页')}
             className="chip"
             disabled={layout === 'scroll' ? page === 0 : spreadIndex === 0}
             onClick={() => move(-1)}
           >
-            {t('上一页')}
+            <span>{t('上一页')}</span>
+            <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m14 6-6 6 6 6"/></svg>
           </button>
           <input
             type="range"
@@ -648,16 +652,17 @@ export function ImageReaderLayout({
               select(Number(e.target.value) - 1);
             }}
           />
-          <span aria-live="polite">
+          <span aria-live="polite" dir="ltr">
             {page + 1} / {count}
           </span>
           <button
-            type="button"
+            type="button" aria-label={t('下一页')} title={t('下一页')}
             className="chip"
             disabled={layout === 'scroll' ? page >= count - 1 : spreadIndex >= spreads.length - 1}
             onClick={() => move(1)}
           >
-            {t('下一页')}
+            <span>{t('下一页')}</span>
+            <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m10 6 6 6-6 6"/></svg>
           </button>
         </div>
       </div>

@@ -62,7 +62,7 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
     var fromAbout by remember { mutableStateOf(false) }
     LaunchedEffect(check.requests) {
         val explicit = check.requests > 0
-        if (!explicit && !prefs.autoAppUpdates) return@LaunchedEffect
+        if (!explicit && (prefs.incognito || !prefs.autoAppUpdates)) return@LaunchedEffect
         fromAbout = explicit && onAbout
         sessionManual = explicit
         if (explicit) release = null
@@ -70,12 +70,13 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
         check.loading = true
         check.notice = null
         try {
-            val found = sourceCall(context, prefs.proxy) { service, request -> service.checkAppRelease(current, request) }
+            val found = sourceCall(context) { service, request -> service.checkAppRelease(current, explicit, request) }
             if (found == null) {
                 if (explicit && canShowResult()) check.notice = "软件已是最新版本"
             } else {
                 val info = JSONObject(found.description(false, emptyList()))
-                if (canShowResult() && (explicit || prefs.autoAppUpdates && prefs.ignoredAppVersion != info.getString("version"))) {
+                val downgradeIgnored = info.optBoolean("downgrade") && prefs.ignoreAppDowngrade
+                if (canShowResult() && !downgradeIgnored && (explicit || prefs.autoAppUpdates && prefs.ignoredAppVersion != info.getString("version"))) {
                     release = found
                 } else found.close()
             }
@@ -89,9 +90,9 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
         }
     }
     LaunchedEffect(Unit) {
-        if (!prefs.autoSourceUpdates) return@LaunchedEffect
+        if (prefs.incognito || !prefs.autoSourceUpdates) return@LaunchedEffect
         try {
-            sourceCall(context, prefs.proxy) { service, request -> service.checkPluginUpdates(request) }.use { changes ->
+            sourceCall(context) { service, request -> service.checkAllPluginUpdates(current,request) }.use { changes ->
                 clearPending()
                 pending = changes.items().filter { change ->
                     val entry = JSONObject(change.description()).optJSONObject("entry")
@@ -139,7 +140,7 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
         var saveFailed by remember(pending) { mutableStateOf(false) }
         AlertDialog(onDismissRequest={if (!saving) clearPending()},title={Text(prefs.copy.text("发现 {count} 个插件更新",mapOf("count" to pending.size.toString())))},
             text={Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(prefs.tr("确认后下载并安装以下官方插件，保留登录状态与设置。"))
+                Text(prefs.tr("确认前请核对插件来源和版本。"))
                 if (updates.isNotEmpty()) TextButton(enabled=!saving,onClick={
                     saving = true
                     scope.launch {
@@ -164,7 +165,8 @@ private fun ReleaseDialog(release:AppRelease,current:String,prefs:ReaderPreferen
     val context=LocalContext.current
     val installer=remember{AppInstaller(context as Activity)}
     val abis=remember{Build.SUPPORTED_ABIS.toList()}
-    val info=remember(release){JSONObject(release.description(prefs.copy.locale().startsWith("zh"),abis))}
+    var selected by remember(release){mutableStateOf(release)}
+    val info=remember(selected){JSONObject(selected.description(prefs.copy.locale().startsWith("zh"),abis))}
     val version=info.getString("version")
     val scope=rememberCoroutineScope()
     var prepared by remember(release){mutableStateOf<String?>(null)}
@@ -193,6 +195,12 @@ private fun ReleaseDialog(release:AppRelease,current:String,prefs:ReaderPreferen
     AlertDialog(onDismissRequest={if (!savingReminder) close()},title={Text(prefs.tr(if(info.getBoolean("downgrade")) "发现官方最新版本" else "发现软件新版本"))},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
             Text(prefs.copy.text("当前版本：{current}，最新版本：{latest}",mapOf("current" to current,"latest" to version)))
+            info.optJSONObject("latest")?.let { alternate ->
+                val alternateVersion = alternate.optString("version")
+                TextButton(enabled=job == null && prepared == null,onClick={
+                    selected.latest()?.let { selected = it }
+                }) { Text(prefs.copy.text("查看另一个版本 {version} 的差异", mapOf("version" to alternateVersion))) }
+            }
             if(info.getBoolean("downgrade"))Text(prefs.tr("官方最新版本的版本号低于当前已安装版本。继续将回退版本号，请确认后再安装。"))
             info.optString("notes").takeIf{it.isNotBlank()}?.let{Text(it)}
             Text(prefs.tr(if(info.isNull("size"))"没有适合此设备的安装包，请前往官方发布页下载" else "确认后在应用内下载安装包，再由系统提示你确认安装。"))
@@ -208,6 +216,15 @@ private fun ReleaseDialog(release:AppRelease,current:String,prefs:ReaderPreferen
                     finally { savingReminder = false }
                 }
             }) { Text(prefs.tr("不再提醒")) }
+            if (info.optBoolean("downgrade") && job == null && prepared == null) TextButton(enabled=!savingReminder,onClick={
+                savingReminder = true
+                scope.launch {
+                    try { prefs.updateIgnoreAppDowngrade(true); dismiss() }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { message = "无法保存提醒设置，请重试" }
+                    finally { savingReminder = false }
+                }
+            }) { Text(prefs.tr("不再提示版本降级")) }
             if(message=="需要安装权限"){
                 Text(prefs.tr("请在系统设置中允许安装此应用提供的更新，返回后点击“继续安装”。"))
                 TextButton(onClick={try{installer.openPermission()}catch(_:Exception){message="无法打开安装权限设置，请重试"}}){Text(prefs.tr("打开安装权限设置"))}
@@ -223,12 +240,23 @@ private fun ReleaseDialog(release:AppRelease,current:String,prefs:ReaderPreferen
                     fraction = 0f
                     downloadFailed = false
                     message = null
-                    val path=sourceCall(context,prefs.proxy){_,r->release.prepareApk(abis,object:UpdateProgress{
+                    val path=sourceCall(context){_,r->selected.prepareApk(abis,object:UpdateProgress{
                         override fun received(bytes:ULong,total:ULong){scope.launch{fraction=bytes.toFloat()/total.toFloat()}}
                     },r).also { pendingFile.set(File(it)) }}
                     prepared=path;install(path)
                 }catch(e:CancellationException){discard();throw e}
-                catch(_:SourceFailure.Unsupported){downloadFailed=true;message="安装包校验失败，请重新下载"}
+                catch(_:SourceFailure.Cancelled){discard()}
+                catch(failure:SourceFailure){
+                    downloadFailed=true
+                    message=when(failure){
+                        is SourceFailure.Unsupported -> "安装包校验失败，请重新下载"
+                        is SourceFailure.Storage -> "下载更新失败，请检查存储空间后重试"
+                        is SourceFailure.Unavailable -> "更新服务暂时不可用，请稍后重试或前往官方发布页"
+                        is SourceFailure.Network, is SourceFailure.Connection, is SourceFailure.ReceiveTimeout,
+                        is SourceFailure.Timeout, is SourceFailure.Dns, is SourceFailure.FirewallBlocked -> "网络连接失败，无法下载更新，请检查网络后重试或前往官方发布页"
+                        else -> "无法下载或安装更新，请重试或前往官方发布页"
+                    }
+                }
                 catch(_:Exception){downloadFailed=true;message="无法下载或安装更新，请重试或前往官方发布页"}
                 finally {job=null}
             }

@@ -60,6 +60,20 @@ internal fun MetadataActions(sourceKey:String,detail:JSONObject,site:JSONObject,
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MetadataTags(source: String, detail: JSONObject, prefs: ReaderPreferences, pageOverride: Boolean?) {
+    var selected by remember(detail) { mutableStateOf<DetailTag?>(null) }
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
+        horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+        for (name in detail.optJSONArray("tags").strings().distinct()) {
+            AssistChip(onClick = { selected = DetailTag(name, name, null, "") },
+                label = { Text(translatedTagName(source, name, "", true, pageOverride, prefs)) })
+        }
+    }
+    selected?.let { TagTranslationDialog(source, prefs, it) { selected = null } }
+}
+
 private data class MetadataMagnet(val hash:String,val url:String,val name:String,val info:String,val tags:List<String>)
 
 private fun magnetText(data:JSONObject,key:String,required:Boolean=false,limit:Int=4096):String {
@@ -95,6 +109,8 @@ private fun magnetHash(address:String):String {
     }
 }
 
+internal fun validMagnetCount(raw: String) = readMagnets(raw).size
+
 private fun readMagnets(raw:String):List<MetadataMagnet> {
     val list=JSONArray(raw)
     require(list.length()<=500)
@@ -115,10 +131,10 @@ internal fun MetadataMagnets(source:String,id:String,prefs:ReaderPreferences,rea
     var attempt by remember(source,id) {mutableIntStateOf(0)}
     var rows by remember(source,id) {mutableStateOf<List<MetadataMagnet>?>(null)}
     var error by remember(source,id) {mutableStateOf<String?>(null)}
-    LaunchedEffect(source,id,prefs.proxy,attempt) {
+    LaunchedEffect(source,id,attempt) {
         rows=null;error=null
         try {
-            rows=readMagnets(reader.read(context,prefs.proxy){s,r->s.browse(source,BrowseMethod.METADATA_MAGNETS,JSONArray().put(id).toString(),r)})
+            rows=readMagnets(reader.read(context){s,r->s.browse(source,BrowseMethod.METADATA_MAGNETS,JSONArray().put(id).toString(),r)})
         } catch(e:CancellationException){throw e}
         catch(e:Exception){error=sourceMessage(e)}
     }
@@ -127,7 +143,7 @@ internal fun MetadataMagnets(source:String,id:String,prefs:ReaderPreferences,rea
         val list=rows
         when {
             error!=null -> SourceReadFailure(source,error!!,prefs){attempt++}
-            list==null -> CircularProgressIndicator()
+            list==null -> InlineLoading()
             list.isEmpty() -> Text(prefs.tr("暂无磁链资源"))
             else -> for(row in list) {
                 Text(row.name,style=MaterialTheme.typography.titleSmall)
@@ -211,14 +227,14 @@ internal fun MetadataPage(store:ProgressStore,prefs:ReaderPreferences,initialSou
     var images by remember(source){mutableStateOf<SourceImages?>(null)}
     var setupError by remember(source){mutableStateOf<String?>(null)}
     var baseAttempt by remember {mutableIntStateOf(0)}
-    LaunchedEffect(source,baseAttempt,prefs.proxy){
+    LaunchedEffect(source,baseAttempt){
         var acquired:SourceImages?=null
         setupError=null
         try {
-            if(sites.isEmpty()) sites=JSONArray(sourceCall(context,prefs.proxy){s,r->s.discoverySources(r)}).objects()
+            if(sites.isEmpty()) sites=JSONArray(sourceCall(context){s,r->s.discoverySources(r)}).objects()
             if(source!=initialSource){
-                site=JSONObject(sourceCall(context,prefs.proxy){s,r->s.sourceManifest(source,r)})
-                sourceCall(context,prefs.proxy){s,r->acquired=s.sourceImages(source,store,r)}
+                site=JSONObject(sourceCall(context){s,r->s.sourceManifest(source,r)})
+                sourceCall(context){s,r->acquired=s.sourceImages(source,store,r)}
                 images=acquired
             }
             awaitCancellation()
@@ -227,12 +243,12 @@ internal fun MetadataPage(store:ProgressStore,prefs:ReaderPreferences,initialSou
         finally{images=null;acquired?.close()}
     }
     val current=site
-    LaunchedEffect(source,term,attempt,current,prefs.proxy){
+    LaunchedEffect(source,term,attempt,current){
         if(current==null || term.isBlank() || id!=null) return@LaunchedEffect
         error=null;results=null
         try {
             val args=JSONArray().put(term).put(JSONObject().put("category",category))
-            val raw=reader.read(context,prefs.proxy){s,r->s.browse(source,BrowseMethod.METADATA_SEARCH,args.toString(),r)}
+            val raw=reader.read(context){s,r->s.browse(source,BrowseMethod.METADATA_SEARCH,args.toString(),r)}
             val rows=JSONArray(raw)
             require(rows.length()<=100)
             val records=List(rows.length()) {rows.getJSONObject(it).also {row->validateMetadata(row,current,false)}}
@@ -245,35 +261,48 @@ internal fun MetadataPage(store:ProgressStore,prefs:ReaderPreferences,initialSou
     fun submit(word:String) { query=word;term=word.trim();id=null;results=null;error=null;attempt++ }
     val selected=id
     BackHandler(selected!=null && results!=null){id=null}
+    var hideMetadataBar by remember { mutableStateOf(false) }
+    val parentToolbar = LocalReaderToolbar.current
+    CompositionLocalProvider(LocalReaderToolbar provides { hide ->
+        hideMetadataBar = hide
+        parentToolbar?.invoke(hide)
+    }) {
     Column(Modifier.fillMaxSize()){
-        Row {
-            OutlinedTextField(query,{query=it},Modifier.weight(1f),singleLine=true,label={Text(prefs.tr("搜索作品资料"))},
-                keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={submit(query)}))
-            if(query.isNotEmpty() || selected!=null) TextButton(onClick={submit("")}){Text(prefs.tr("清空"))}
-        }
-        Row {
-            TextButton(enabled=query.isNotBlank(),onClick={submit(query)}){Text(prefs.tr("搜索"))}
-            val options=sites.filter { r->r.optBoolean("metadataDetail") && (r.optString("key")==initialSource || r.optBoolean("metadataSearch")) &&
-                (r.optString("category")==category || category in r.optJSONArray("rankingCategories").strings())}
-            if(options.size>1) Box {
-                TextButton(onClick={menu=true}){Text(prefs.tr("资料来源"))}
-                DropdownMenu(menu,{menu=false}) {for(row in options) DropdownMenuItem(text={Text(row.optString("name"))},onClick={
-                    menu=false
-                    val key=row.getString("key")
-                    if(key!=source){source=key;term=query.trim();id=initialId.takeIf {key==initialSource};results=null;attempt++}
-                })}
+        if (!hideMetadataBar) {
+            ParkSearchInput(query, { if (it.isEmpty()) submit("") else query = it },
+                prefs.tr("搜索作品资料"), Modifier.pageSearchPadding()) { submit(query) }
+            Row(Modifier.padding(horizontal = ParkGap.page)) {
+                if (query.isEmpty() && selected != null) ParkTool(prefs.tr("清空"), R.drawable.close_action) { submit("") }
+                val options=sites.filter { r->r.optBoolean("metadataDetail") && (r.optString("key")==initialSource || r.optBoolean("metadataSearch")) &&
+                    (r.optString("category")==category || category in r.optJSONArray("rankingCategories").strings())}
+                if(options.size>1) Box {
+                    ParkMenuChip(prefs.tr("资料来源"), source != initialSource, { menu = true })
+                    DropdownMenu(menu,{menu=false}) {for(row in options) DropdownMenuItem(text={Text(row.optString("name"))},onClick={
+                        menu=false
+                        val key=row.getString("key")
+                        if(key!=source){source=key;term=query.trim();id=initialId.takeIf {key==initialSource};results=null;attempt++}
+                    })}
+                }
             }
         }
         when {
             setupError!=null->SourceReadFailure(source,setupError!!,prefs){baseAttempt++}
-            current==null->CircularProgressIndicator()
+            current==null->PageLoading()
             selected!=null->key(source,selected){OnlineDetail(store,source,selected,seed,true,current,if(source==initialSource)initialImages else images,prefs,sites,
                 metadataContext=origin.takeIf {source==initialSource && selected==initialId},openSite={menu=true},openRelated={})}
             error!=null->SourceReadFailure(source,error!!,prefs){attempt++}
-            term.isBlank()->Text(prefs.tr("搜索作品资料"))
-            results==null->CircularProgressIndicator()
-            results!!.isEmpty()->Text(prefs.tr("未找到作品资料"))
-            else->LazyColumn {items(results.orEmpty()){row->TextButton(onClick={id=row.getString("id")}){Text(row.getString("code")+" · "+row.getString("title"))}}}
+            term.isBlank()->Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) { Text(prefs.tr("搜索作品资料")) }
+            results==null->PageLoading()
+            results!!.isEmpty()->Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) { Text(prefs.tr("未找到作品资料")) }
+            else -> LazyColumn {
+                items(results.orEmpty()) { row ->
+                    TextButton(onClick = { id = row.getString("id") }) {
+                        Text(row.getString("code") + " · ")
+                        RemoteText(row.getString("title"), prefs.autoTranslate, prefs, silentFailure = true)
+                    }
+                }
+            }
         }
+    }
     }
 }

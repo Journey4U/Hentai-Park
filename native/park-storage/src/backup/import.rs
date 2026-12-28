@@ -6,7 +6,6 @@ use crate::{
     cookies::{self, Files},
     recovery::{valid_key, Partition},
 };
-use flate2::read::MultiGzDecoder;
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use std::{
@@ -18,7 +17,72 @@ use url::Url;
 
 pub struct DecodedBackup(Value);
 
+// Early Web archives wrote milliseconds to the native section and kept
+// novel offsets only in the accompanying Web section. Native archives never
+// need this conversion. Never infer a unit from the magnitude of a position.
+fn upgrade_web_library(data: &mut Value) {
+    if data.get("webLibraryVersion").is_some()
+        || data
+            .pointer("/webBackup/manifest/format")
+            .and_then(Value::as_str)
+            != Some("hentai-park-web-backup")
+    {
+        return;
+    }
+    let mut library = data["library"].take();
+    let offsets: BTreeMap<_, _> = data["webBackup"]["chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some((
+                (
+                    c["source"].as_str()?,
+                    c["work_id"].as_str()?,
+                    c["chapter_id"].as_str()?,
+                ),
+                c["text_offset"].as_u64()?,
+            ))
+        })
+        .collect();
+    for section in ["chapters", "history"] {
+        for row in library
+            .get_mut(section)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for key in ["position", "duration"] {
+                if let Some(ms) = row[key].as_u64() {
+                    row[key] = Value::from(ms.saturating_add(500) / 1000);
+                }
+            }
+            if section == "chapters" && row["lastPage"].is_null() {
+                if let (Some(src), Some(work), Some(chapter)) = (
+                    row["source"].as_str(),
+                    row["workId"].as_str(),
+                    row["chapterId"].as_str(),
+                ) {
+                    if let Some(&offset) = offsets.get(&(src, work, chapter)) {
+                        row["lastPage"] = Value::from(offset);
+                    }
+                }
+            }
+        }
+    }
+    data["library"] = library;
+}
+
 impl DecodedBackup {
+    /// 在取得恢复锁之前完成身份认证，错误密码不会触碰书库或会话。
+    pub fn open(path: &Path, password: Option<&str>, cancelled: impl Fn() -> bool) -> Result<Self> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let stream = super::envelope::open(path, password, &cancelled)?;
+        Self::read(stream, cancelled)
+    }
+
     /// Archive decoding uses no library state. Open the recovery gate only for planning and apply.
     pub fn read(stream: impl Read, cancelled: impl Fn() -> bool) -> Result<Self> {
         use super::cancel_read::CancelRead;
@@ -26,15 +90,32 @@ impl DecodedBackup {
             return Err(Error::Cancelled);
         }
         let compressed = CancelRead::new(stream, &cancelled);
-        let decoded = CancelRead::new(MultiGzDecoder::new(compressed), &cancelled);
+        let decoded = CancelRead::new(super::envelope::decode(compressed), &cancelled);
         let parsed = serde_json::from_reader(std::io::BufReader::new(decoded));
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        let data: Value = parsed?;
+        let mut data: Value = parsed?;
         if data["format"] != "parkbak" || data["version"].as_i64() != Some(1) {
             return Err(Error::Invalid);
         }
+        // Older Windows v1 archives labelled locally imported scripts as URL
+        // sources with an empty address. Preserve their settings and ordering
+        // without advertising an install/update URL to any consumer.
+        if let Some(rows) = data
+            .pointer_mut("/sources/sources")
+            .and_then(Value::as_array_mut)
+        {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                if row.get("origin").and_then(Value::as_str) == Some("url")
+                    && row.get("url").and_then(Value::as_str) == Some("")
+                {
+                    row.remove("origin");
+                    row.remove("url");
+                }
+            }
+        }
+        upgrade_web_library(&mut data);
         Ok(Self(data))
     }
 
@@ -162,7 +243,7 @@ impl Import {
         };
         if !data["settings"].is_null() {
             let mut incoming = object(Some(data["settings"].take()))?;
-            super::desktop::portable_theme(&mut incoming)?;
+            super::desktop::normalize_imported_settings(&mut incoming)?;
             if !incoming
                 .iter()
                 .all(|(k, v)| park_domain::settings::valid(k, v))
@@ -247,7 +328,11 @@ impl Import {
             let mut state = object(read_json(&root.join(&file))?)?;
             if let Some(v) = opts.get(key) {
                 let mut local = object(state.remove("settings"))?;
-                local.extend(v.as_object().ok_or(Error::Invalid)?.clone());
+                // 老版本的普通备份可能混有请求头，不能凭它覆盖本机的敏感设置。
+                local.extend(sources::scoped_options(
+                    v.as_object().ok_or(Error::Invalid)?.clone(),
+                    private.contains_key(key) || jars.contains_key(key),
+                ));
                 state.insert("settings".into(), local.into());
             }
             if let Some(v) = private.get(key) {
@@ -261,12 +346,12 @@ impl Import {
             }
             if let Some(v) = jars.get(key) {
                 let after: Files = super::desktop::cookie_files(v)?;
-                cookies::parse(&after, true).map_err(|_| Error::Invalid)?;
                 if let Some(record) = installed.get(key) {
                     let before = sources::cookies_on_disk(root, key)?;
                     if !before.is_empty() || !after.is_empty() {
                         let allowed = domains(key, record["sha256"].as_str().unwrap_or(""))?;
-                        cookies::validate_domains(&after, &allowed).map_err(|_| Error::Invalid)?;
+                        let after =
+                            cookies::restore_scope(after, &allowed).map_err(|_| Error::Invalid)?;
                         self.cookies.insert(
                             key.clone(),
                             Partition {
@@ -278,7 +363,7 @@ impl Import {
                     }
                     state.remove("restoreCookies");
                 } else {
-                    state.insert("restoreCookies".into(), v.clone());
+                    state.insert("restoreCookies".into(), serde_json::to_value(after)?);
                 }
             }
             if !installed.contains_key(key) {

@@ -19,7 +19,8 @@ import SwiftUI
   @State private var site: InstalledSite?
 
   init(session: ProgressSession, locale: String, incognito: Bool, tr: @escaping (String) -> String,
-       back: @escaping () -> Void, category: Int64?) {
+       back: @escaping () -> Void, category: Int64?, showFilters: Bool = false) {
+    _showFilters = State(initialValue: showFilters)
     self.session = session
     self.locale = locale
     self.incognito = incognito
@@ -59,7 +60,7 @@ import SwiftUI
                 run { try await session.setFavoriteInterval(value) }
               })) {
                 ForEach(Array(Set([0, 6, 12, 24, 48, 168, hours])).sorted(), id: \.self) { item in
-                  Text(item == 0 ? tr("关闭") : tr("每 {hours} 小时").replacingOccurrences(of: "{hours}", with: String(item))).tag(item)
+                  Text(item == 0 ? tr("关") : tr("每 {hours} 小时").replacingOccurrences(of: "{hours}", with: String(item))).tag(item)
                 }
               }.disabled(operation != nil)
               ForEach(FavoriteFilter.allCases, id: \.self) { filter in
@@ -94,8 +95,8 @@ import SwiftUI
                   VStack(alignment: .leading) { Text(row.title); Text(row.label).font(.caption) }
                 }.disabled(operation != nil)
               }
-            } else if !failed { ProgressView() }
-          }
+            }
+          }.parkPageLoading(data == nil && !failed)
         }
       }
     }.task(id: category) {

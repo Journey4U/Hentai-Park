@@ -19,8 +19,10 @@ const LIBRARY: [(&str,&str);4] = [
         WHERE favorite OR reader_mode IS NOT NULL OR EXISTS(SELECT 1 FROM work_categories wc WHERE wc.source=w.source AND wc.work_id=w.id) ORDER BY w.rowid"),
     ("chapters", "SELECT json_object('source',source,'workId',work_id,'chapterId',chapter_id,'title',title,'sort',sort,
         'read',json(iif(read,'true','false')),'lastPage',last_page,'pageCount',page_count,'progressUpdatedAt',progress_updated_at,
-        'dateRead',date_read,'position',position,'duration',duration,'positionUpdatedAt',position_updated_at)
-        FROM chapters WHERE read OR progress_updated_at IS NOT NULL OR position_updated_at IS NOT NULL ORDER BY rowid"),
+        'dateRead',date_read,'position',position,'duration',duration,'positionUpdatedAt',position_updated_at,
+        'mediaKind',(SELECT CASE WHEN json_valid(w.json) THEN json_extract(w.json,'$.mediaKind') END
+            FROM works w WHERE w.source=c.source AND w.id=c.work_id))
+        FROM chapters c WHERE read OR progress_updated_at IS NOT NULL OR position_updated_at IS NOT NULL ORDER BY rowid"),
     ("history", "SELECT json_object('item',json(w.json),'source',h.source,'workId',h.work_id,'time',h.time,
         'chapterId',h.chapter_id,'chapterTitle',h.chapter_title,'page',h.page,'pageCount',h.page_count,'position',h.position)
         FROM history h JOIN works w ON w.source=h.source AND w.id=h.work_id ORDER BY h.rowid"),
@@ -78,7 +80,7 @@ fn group(
 pub fn write(
     db: &Connection,
     root: &Path,
-    dest: impl Write,
+    mut dest: impl Write,
     scope: Scope,
     library: bool,
     settings: bool,
@@ -92,9 +94,12 @@ pub fn write(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid)?
         .as_millis();
-    write_at(
-        db, root, dest, scope, library, settings, plugins, stamp, cancelled,
-    )
+    // 旧入口没有口令参数，不能绕过凭据强制加密或自动备份的本机保护。
+    super::envelope::write(&mut dest, scope, None, |writer| {
+        write_at(
+            db, root, writer, scope, library, settings, plugins, stamp, cancelled,
+        )
+    })
 }
 
 pub(super) fn write_at(
@@ -130,13 +135,15 @@ pub(super) fn write_sections(
         let orphaned: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM tavern_edits e
              WHERE NOT EXISTS(SELECT 1 FROM tavern_resources r WHERE r.uid=e.uid))",
-            [], |row| row.get(0),
+            [],
+            |row| row.get(0),
         )?;
         if orphaned {
             return Err(Error::Invalid);
         }
     }
-    let mut out = GzEncoder::new(dest, Compression::default());
+    use super::envelope::Limited;
+    let mut out = Limited::new(GzEncoder::new(Limited::new(dest), Compression::default()));
     let origin = if scope == Scope::Automatic {
         "automatic"
     } else {
@@ -181,7 +188,7 @@ pub(super) fn write_sections(
         group(&mut out, &tx, "library", &LIBRARY, &cancelled)?;
     }
     out.write_all(b"}")?;
-    out.finish()?.flush()?;
+    out.0.finish()?.flush()?;
     tx.commit()?;
     Ok(())
 }

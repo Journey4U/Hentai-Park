@@ -1,7 +1,226 @@
 import Foundation
 
+public struct SiteFilterPreset: Codable, Sendable {
+  public var filters: [String: PluginOptionValue]
+  public var common: [String: [String: PluginOptionValue]]
+  public var start: String?
+  public var end: String?
+
+  public init(filters: [String: PluginOptionValue], common: [String: [String: PluginOptionValue]],
+              dates: ClosedRange<Date>?) {
+    self.filters = filters
+    self.common = common
+    if let dates {
+      let format = Self.dayFormat()
+      start = format.string(from: dates.lowerBound)
+      end = format.string(from: dates.upperBound)
+    }
+  }
+
+  // Flutter stores local calendar days, with an optional ISO timestamp suffix.
+  fileprivate static func dayFormat() -> DateFormatter {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.dateFormat = "yyyy-MM-dd"
+    return formatter
+  }
+
+  public var dates: ClosedRange<Date>? {
+    guard let start, let end else { return nil }
+    let format = Self.dayFormat()
+    guard let lower = format.date(from: String(start.prefix(10))),
+          let upper = format.date(from: String(end.prefix(10))), lower <= upper else { return nil }
+    return lower...upper
+  }
+
+  public func boundaries(_ rules: [String: SiteCommonRule]) -> [String: [String: String]] {
+    var result: [String: [String: String]] = [:]
+    for dimension in SiteCommonRule.dimensions {
+      guard let rule = rules[dimension], let fields = common[dimension] else { continue }
+      var row: [String: String] = [:]
+      for key in rule.range {
+        switch fields[key] {
+        case .number(let n): row[key] = NSDecimalNumber(decimal: n).stringValue
+        case .text(let text): row[key] = text
+        default: break
+        }
+      }
+      if case .text(let order) = fields["order"], rule.sort.contains(order) { row["order"] = order }
+      if !row.isEmpty {
+        var candidate = result
+        candidate[dimension] = row
+        if (try? SiteCommonRule.validated(candidate, rules: rules)) != nil { result = candidate }
+      }
+    }
+    return result
+  }
+
+  public enum RestoreError: Error, Equatable {
+    case unavailable(String)
+  }
+
+  /// Preserve the user's original typed selections for editing, including choices that
+  /// may have disappeared. Never restore credentials or use a preset to skip a directory.
+  public func draft(definitions: [PluginOption], excluding: Set<String> = []) -> [String: PluginOptionValue] {
+    var result = SiteBrowseOptions.defaults(definitions)
+    for option in definitions where option.secret != true && option.type != "password" && !excluding.contains(option.key) {
+      guard let value = filters[option.key] else { continue }
+      switch value {
+      case .none: result[option.key] = nil
+      case .text where option.type == "multi", .number where option.type == "multi":
+        result[option.key] = value == .text("") ? .list([]) : .list([value])
+      default: result[option.key] = value
+      }
+    }
+    return result
+  }
+
+  @MainActor
+  public func restored(source: String, feed: String?, keyword: String, definitions: [PluginOption],
+                       excluding: Set<String> = [],
+                       load: (SiteFilterQuery) async throws -> [PluginOption.Choice]) async throws -> [String: PluginOptionValue] {
+    let values = draft(definitions: definitions, excluding: excluding)
+    var pending = definitions
+    var resolved = Set<String>()
+    var result: [String: PluginOptionValue] = [:]
+    while !pending.isEmpty {
+      try Task.checkCancellation()
+      guard let index = pending.firstIndex(where: { resolved.isSuperset(of: $0.dependsOn ?? []) }) else {
+        throw SiteReadError.malformed
+      }
+      let option = pending.remove(at: index)
+      let key = option.key
+      resolved.insert(key)
+      let editable = !excluding.contains(key) && option.secret != true && option.type != "password"
+      let stored = editable && filters[key] != nil
+      let previous = values[key]
+      let selected = previous != nil && previous != .text("") && previous != .list([])
+      guard (option.dependsOn ?? []).allSatisfy({ name in
+        guard let value = result[name] else { return false }
+        return value != .none && value != .text("") && value != .list([])
+      }) else {
+        if stored && selected { throw RestoreError.unavailable(key) }
+        continue
+      }
+      result[key] = option.defaultValue
+      guard stored else { continue }
+      guard let previous else { result[key] = nil; continue }
+      var choices = option.values ?? []
+      if option.dynamic == true {
+        if !selected { result[key] = previous; continue }
+        guard let query = SiteFilterQuery(source: source, feed: feed, keyword: keyword, option: option,
+                                          values: result, definitions: definitions) else {
+          throw RestoreError.unavailable(key)
+        }
+        choices = try await load(query)
+        try Task.checkCancellation()
+      }
+      let offered = Set(choices.map(\.value))
+      switch (option.type ?? "select", previous) {
+      case ("number", .number(let value)):
+        var n = value, integer = Decimal()
+        NSDecimalRound(&integer, &n, 0, .down)
+        if value >= (option.min ?? 0), option.max.map({ value <= $0 }) ?? true,
+           (option.step ?? 1) < 1 || integer == value { result[key] = previous }
+      case ("switch", .flag), ("text", .text): result[key] = previous
+      case ("multi", .list(let items)) where items.allSatisfy(offered.contains): result[key] = previous
+      case ("select", _) where offered.contains(previous): result[key] = previous
+      case ("multi", _), ("select", _): throw RestoreError.unavailable(key)
+      default: break
+      }
+    }
+    return result
+  }
+}
+
+extension SiteWork {
+  public static func withinDays(_ rows: [SiteWork], _ dates: ClosedRange<Date>?) -> [SiteWork] {
+    guard let dates else { return rows }
+    let calendar = Calendar(identifier: .gregorian)
+    let format = SiteFilterPreset.dayFormat()
+    return rows.filter { item in
+      let value = item.listingField("date")
+      if let n = value as? NSNumber {
+        let seconds = abs(n.doubleValue) > 99_999_999_999 ? n.doubleValue / 1000 : n.doubleValue
+        guard abs(seconds) <= 8_640_000_000_000 else { return false }
+        return dates.contains(calendar.startOfDay(for: Date(timeIntervalSince1970: seconds)))
+      }
+      guard let raw = value as? String ?? item.uploaded,
+            let date = format.date(from: String(raw.prefix(10))) else { return false }
+      return dates.contains(date)
+    }
+  }
+}
+
+private let presetLock = NSLock()
+
+extension ProgressSession {
+  private static func presetKey(source: String, feed: String?) throws -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    return String(decoding: try encoder.encode([source, feed] as [String?]), as: UTF8.self)
+  }
+
+  private static func readPresets(_ file: URL) throws -> [String: Any] {
+    do {
+      let data = try Data(contentsOf: file)
+      guard let settings = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        throw SiteReadError.malformed
+      }
+      return settings["rememberedFilters"] as? [String: Any] ?? [:]
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [:] }
+  }
+
+  public func filterPreset(source: String, feed: String?) async throws -> SiteFilterPreset? {
+    let file = directory.appendingPathComponent("park/settings.json")
+    let key = try Self.presetKey(source: source, feed: feed)
+    return try await run { _, _ in
+      guard let value = try Self.readPresets(file)[key] as? [String: Any] else { return nil }
+      return try? JSONDecoder().decode(SiteFilterPreset.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+  }
+
+  public func saveFilterPreset(source: String, feed: String?, value: SiteFilterPreset?) async throws {
+    let file = directory.appendingPathComponent("park/settings.json")
+    let key = try Self.presetKey(source: source, feed: feed)
+    try await run { store, _ in
+      presetLock.lock()
+      defer { presetLock.unlock() }
+      var scopes = try Self.readPresets(file)
+      if let value {
+        scopes[key] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+      } else if scopes.removeValue(forKey: key) == nil { return }
+      let data = try JSONSerialization.data(withJSONObject: scopes)
+      try store.savePreference(name: "rememberedFilters", json: String(decoding: data, as: UTF8.self))
+    }
+  }
+}
+
 public struct SiteBrowseOptions: Sendable {
+  public struct Directory: Decodable, Sendable {
+    public let option: String
+    public let mode: String
+  }
+
   public struct Feed: Decodable, Sendable, Identifiable {
+    public let directory: Directory?
+    public var directoryOption: PluginOption? {
+      guard let directory, ["page", "shortcut"].contains(directory.mode) else { return nil }
+      return options?.first { $0.key == directory.option && ["select", "multi"].contains($0.type ?? "select") }
+    }
+    public var directoryKeys: Set<String> {
+      guard let directoryOption else { return [] }
+      var keys: Set<String> = [directoryOption.key]
+      var queue = [directoryOption]
+      while let option = queue.popLast() {
+        for parent in option.dependsOn ?? [] where keys.insert(parent).inserted {
+          if let field = options?.first(where: { $0.key == parent }) { queue.append(field) }
+        }
+      }
+      return keys
+    }
+
     public let key: String
     public let label: String?
     public let options: [PluginOption]?
@@ -13,6 +232,8 @@ public struct SiteBrowseOptions: Sendable {
   public let searchFilters: [PluginOption]
   public let searchCommonFilters: [String: SiteCommonRule]
   public let hasSettings: Bool
+  public let browseLayout: String?
+  public let brandColor: String?
   private let copy: CopyCatalog
 
   init(manifest: String, locale: String) throws {
@@ -20,12 +241,16 @@ public struct SiteBrowseOptions: Sendable {
       let feeds: [Feed]?
       let searchFilters: [PluginOption]?
       let searchCommonFilters: [String: SiteCommonRule]?
+      let browseLayout: String?
+      let color: String?
     }
     let data = Data(manifest.utf8)
     let fields = try JSONDecoder().decode(Fields.self, from: data)
     feeds = fields.feeds ?? []
     searchFilters = fields.searchFilters ?? []
     searchCommonFilters = fields.searchCommonFilters ?? [:]
+    browseLayout = fields.browseLayout
+    brandColor = fields.color
     let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
     hasSettings = object?["account"] is [String: Any] || !(object?["settings"] as? [Any] ?? []).isEmpty
     let words = try object?["i18n"].map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }
@@ -108,7 +333,7 @@ public struct SiteFilterQuery: Hashable, Sendable {
   let parents: [String: PluginOptionValue]
 
   public init?(source: String, feed: String?, keyword: String, option: PluginOption, values: [String: PluginOptionValue], definitions: [PluginOption]) {
-    guard option.dynamic == true else { return nil }
+    guard option.dynamic == true, option.keywordDependent != true || !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
     var parents: [String: PluginOptionValue] = [:]
     for key in option.dependsOn ?? [] {
       guard let parent = definitions.first(where: { $0.key == key }), let value = values[key] else { return nil }

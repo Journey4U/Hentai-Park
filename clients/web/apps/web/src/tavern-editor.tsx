@@ -1,3 +1,4 @@
+import { uuid } from './uuid.js';
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
 import { api, request } from './api.js';
@@ -43,7 +44,7 @@ function ListField({
     <input value={typed} onChange={(e) => edit(e.target.value)} />
   );
 }
-export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (asset: Row) => void }) {
+export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSaved: (asset: Row) => void; onExit?: () => void }) {
   const source = (asset.data ?? {}) as Row;
   const [draft, setDraft] = useState<Row>(() => JSON.parse(JSON.stringify(source)) as Row);
   const [history, setHistory] = useState<{ revision: string; date: string; data: Row }[]>();
@@ -97,6 +98,28 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
     if (privateSession.current || committed.current || (draft === initial.current && !portrait)) return;
     void writeDraft(draftKey, { data: draft, portrait }).catch(() => setMessage(t('草稿保存不可用')));
   }, [draftKey, draft, portrait, incognito]);
+  async function exitCreation() {
+    if (!onExit || saving) return;
+    if (draft === initial.current && !portrait) return onExit();
+    if (privateSession.current) {
+      if (await confirmAction(t('丢弃编辑草稿？'))) onExit();
+      return;
+    }
+    setSaving(true);
+    try {
+      await writeDraft(draftKey, { data: draft, portrait });
+      if (await confirmAction({
+        title: t('返回资源列表'),
+        description: t('草稿已保存在此浏览器中。下次新建时可以继续编辑。'),
+        confirmLabel: t('返回资源列表'),
+      })) onExit();
+    } catch {
+      setMessage(t('草稿保存不可用'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function pickPortrait(file: File) {
     if (file.size > 12 * 1024 * 1024) {
       setMessage(t('文件不能超过12MiB。'));
@@ -327,8 +350,15 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
       return next;
     });
   return (
-    <section className="detail-secondary tavern-editor">
-      <h4>{asset.kind === 'lorebook' ? t('编辑世界书') : t('编辑角色卡')}</h4>
+    <section className={onExit ? 'tavern-editor tavern-create' : 'detail-secondary tavern-editor'}>
+      {onExit ? (
+        <header className="page-header">
+          <h1>{asset.kind === 'lorebook' ? t('新建世界书') : t('新建角色卡')}</h1>
+          <button type="button" className="chip" disabled={saving} onClick={() => void exitCreation()}>
+            {t('返回资源列表')}
+          </button>
+        </header>
+      ) : <h4>{asset.kind === 'lorebook' ? t('编辑世界书') : t('编辑角色卡')}</h4>}
       {recovered && (
         <div className="action-row" role="status">
           {t('已恢复编辑草稿')}
@@ -390,6 +420,9 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
       )}
       <details>
         <summary>{t('AI 创作')}</summary>
+        <p>{t('生成时，创作要求和编辑中的内容会发送给 {host}。', {
+          host: connection ? new URL(connection.endpoint).host : t('你配置的 AI 服务'),
+        })}</p>
         <TavernConnectionEditor
           settings={{ maxTokens: 4096, contextTokens: 32768, temperature: 0.7 }}
           onSelect={setConnection}
@@ -606,7 +639,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
               insertion_order: 100,
             };
             if (Array.isArray(book.entries)) book.entries.push(entry);
-            else (book.entries as Row)[crypto.randomUUID()] = entry;
+            else (book.entries as Row)[uuid()] = entry;
             return next;
           })
         }

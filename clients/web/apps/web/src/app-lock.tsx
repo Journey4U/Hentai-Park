@@ -1,9 +1,12 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { createContext, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { StatusMessage } from '@hentai-park/design-system';
 import { api, request } from './api.js';
+import { suspendMedia } from './media-session.js';
 import { tabId } from './native.js';
 import { t } from './i18n.js';
 import { errorMessage } from './page-ui.js';
+
+export const AppLocked = createContext(false);
 
 /**
  * Non-destructive App Lock overlay: keeps <App /> mounted underneath so reading position,
@@ -21,7 +24,10 @@ export function AppLockGate({ initialLocked = false, onUnlock, children }: { ini
         .get()
         .then((s) => {
           if (!s.authenticated) window.dispatchEvent(new Event('hp:unauthorized'));
-          else setLocked(s.locked === true);
+          else {
+            if (s.locked) suspendMedia();
+            setLocked(s.locked === true);
+          }
         })
         .catch(() => {});
     };
@@ -74,7 +80,7 @@ export function AppLockGate({ initialLocked = false, onUnlock, children }: { ini
   return (
     <>
       <div aria-hidden={locked || undefined} inert={locked || undefined}>
-        {children}
+        <AppLocked.Provider value={locked}>{children}</AppLocked.Provider>
       </div>
       {locked ? (
         <div className="app-lock-overlay" role="dialog" aria-modal="true" aria-label={t('应用锁')}>

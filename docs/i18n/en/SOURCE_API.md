@@ -12,8 +12,8 @@ The Simplified Chinese version of this document is authoritative. Site rules sta
 
 ### Runtime environment
 
-- Plugins run in a headless WebView inside the app, with modern JS and `DOMParser`. The native layer provides crypto, cookies and native HTTP; native HTTP has no CORS restrictions, while browser networking and media follow their own rules below.
-- A plugin's runtime starts the first time the site is used and is released after about 5 idle minutes, or when more than 6 are running. Manifests are cached by "script SHA-256 + runtime version", so launching the app doesn't run plugins. Don't assume a plugin is running as soon as the app starts.
+- Plugins run in their own JS engine inside the app (embedded QuickJS in the core on Android and Apple, QuickJS in a server-side subprocess on Web, a headless WebView2 on Windows), with modern JS and `DOMParser`. The native layer provides crypto, cookies and native HTTP; native HTTP has no CORS restrictions, while browser networking and media follow their own rules below.
+- The host starts and releases runtimes as needed. Do not assume the script runs at app startup or that global variables persist between calls.
 - The same runtime ([`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)) also runs in Node, so you can smoke-test against real sites while developing. The Node host is a development tool, not a security sandbox for untrusted scripts.
 
 ### A minimal plugin
@@ -114,6 +114,8 @@ Implement `reverseSearch(image)` to receive a re-encoded PNG only after the user
 
 The first view shows up to 20 candidates. `reverseSearchMore(continuation)` resolves the remaining matches on demand. Keep continuation data in memory for this query. For browser uploads, `reverseSearchResult(page)` parses the result in the same site session. Only declared HTTPS domains on port 443 are allowed. Never persist uploaded images, responses or credentials, or write them to logs.
 
+Android and Windows may pass `{batchSize: 20}` as the second argument. Return cumulative `{matches, continuation}` in the original order, then the complete array for the last batch or when the second argument is absent. Mark service-provided redirect links with `indirect: true`. Their destinations are unverified.
+
 ```js
 return { browser: {
   url: 'https://example.org/',
@@ -163,6 +165,8 @@ Sources that allow anonymous access but require login for recommendations declar
 
 The client reserves `siteUserAgent`, `siteRequestHeaders`, and `siteCookieImport`. Plugins do not declare these site settings and cannot read them through `this.config`.
 
+Android browser requests apply supported custom site headers and reject automatic redirects to prevent header leakage to other origins. Headers forbidden by the browser cause a configuration error. Site windows attach these headers to the initial navigation only and block cross-host redirects when custom headers are present.
+
 `feeds[].options`, `searchFilters` and `settings` share one format:
 
 ```js
@@ -199,6 +203,8 @@ Select options in `feeds[].options` and `searchFilters` may declare `dynamic: tr
 
 `filterOptions(request)` returns a choice array. Requests contain `scope: 'feed' | 'search'`, `filter` and `values`; feed requests also include `feed`, and search requests may include `keyword`. `values` contains only declared direct parents, never account data, settings or unrelated filters. Children do not load while a parent is unselected or empty.
 
+A feed can declare a category directory with `feeds[].directory`, for example `{option: "category", mode: "page"}`. The `option` must reference a `select` or `multi` field in that feed. In `page` mode the directory opens first and works load after selection. The `shortcut` mode adds a directory entry alongside the normal results. Dependencies, choices and raw values still use `options` and `filterOptions`. Search, rankings and permissions are unchanged. Older clients and feeds without this declaration keep the original filters.
+
 Declare `keywordDependent: true` when search choices depend on the keyword. Changing the keyword resets that option and its descendants while preserving other filters. Parent values in `values` must be strings, numbers or booleans, not multi-select arrays. Remote labels are not fixed UI copy; content and tag translation remain available.
 
 Return at most 500 entries shaped as `{value, label, color?}`. Values are unique strings or finite numbers. Labels are nonempty original-site names without control characters and at most 256 characters; colors use six hexadecimal digits. Group large catalogs into cascading choices instead of silently truncating them. Remote choice labels are not automatically translated.
@@ -219,24 +225,24 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### Network
 
 - `network.mode: 'auto'` (default): try native HTTP first. For same-origin HTTPS GET/HEAD requests without a body, Cloudflare challenges, HTTP 403, 429, or recoverable connection errors trigger one browser retry. DNS, TLS, timeout, response-stream, and ordinary 5xx failures do not open the browser, avoiding extra latency. The target must be within the source's declared domains, and browser fallback keeps the same-origin and redirect restrictions.
-- `network.mode: 'native'`: Force native HTTP with persistent cookies and the configured proxy. A detected Cloudflare challenge returns `CLOUDFLARE` for in-app retry; when the error includes a site verification URL, the user can choose to open its confirmation page.
+- `network.mode: 'native'`: Force native HTTP with persistent cookies. Native apps use the configured app proxy or, if left blank, the system proxy and bypass rules for each destination. Web uses the server deployment settings. A detected Cloudflare challenge returns `CLOUDFLARE` for in-app retry; when the error includes a site verification URL, the user can choose to open its confirmation page.
 
   Documents may navigate within declared domains with the same scheme and port. Unless explicitly supplied, request `origin` comes from the target site URL. Responses preserve the final `url`.
 
   Automatic fallback excludes `followRedirects: false`, `connectAddress`, and unclassified network errors. Browser GET/HEAD requests without a body make at most three ordinary attempts, plus at most one extra read after verification, recovering only connection failures or HTTP 408, 500, 502, 503, and 504; 429 and timeouts are not replayed. Each logical request allows at most one verification navigation across all attempts. Startup, requests, document reads, and disposal have bounded waits. Reads with custom API headers use actual `fetch()` rather than a navigation result. Reused HTML preserves its error status; `responseType: 'base64'` returns base64 of the original bytes.
 
+  Use `document: true` for public same-origin HTML pages. In `auto` or `browser` mode, Windows can load a text GET over HTTPS port 443 in an isolated document with scripts disabled. The request must allow redirects and omit custom headers, a body and a connection address override. Other hosts retain their existing behavior. This option grants no additional domain or post-verification replay permissions.
+
 - `network.vpnHint: true`: declare it for sites that may need a VPN or proxy in mainland China; waits over 8 seconds and failures then mention "may need a VPN or proxy". Don't blame every error on the VPN.
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: Declares a site age gate. `selector` matches the dialog, `auto.clickSelector` its unique confirmation button, `readySelector` accessible content, and `requiredCookies` the cookie names required after confirmation. Only after the user confirms adulthood at the app entrance does the hidden browser simulate a click, then check that the gate disappears, content appears, cookies exist and navigation settles. Incomplete or unmatched rules and failed automatic confirmation allow retry. When the error provides a site verification URL, users can open it, handle the page manually and explicitly tap Done. Source-domain and cookie-partition restrictions still apply; operation notifications never replay the original action automatically. This declaration is only for age gates, not login, payment or posting.
-
-`auto.birthDate` declares either `{dateSelector}` or `{yearSelector, monthSelector, daySelector}`. Only after local adult confirmation, and only when the date fields and button are unique within one same-origin age form with no other submittable inputs, the framework submits the fixed date 1999-12-31. It does nothing on a mismatch and does not read a real birthday.
-
-Optional `auto.checkSelector` checks one unique checkbox inside the age gate. Questionnaire gates may declare `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`. Submit automatically only after adulthood is confirmed in the app, every question and complete answer matches exactly, all questions share one form and the submit button is unique. Never guess or submit unknown or ambiguous questions, or fill login or other forms.
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android and Windows check the gate, content and required cookies. After the user confirms adulthood, the isolated page may run declared same-origin confirmation actions. The site remains available for manual interaction. A stable document and URL for at least 500 ms allow one retry of the original read. A cross-origin redirect, expired session or cancellation prevents replay.
 - Network errors carry safe `diagnostics` fields `host`, `transport` and `reason`, distinguishing TLS certificates, handshakes, DNS, connections and timeouts; automatic logs record only these allowed fields. `reason: 'TLS_HANDSHAKE_TERMINATED'` only means the native `HandshakeException.message` is exactly `Connection terminated during handshake` (the connection dropped before the handshake completed, not a certificate failure); only HTTPS GET/HEAD requests without a body retry once on it, and nothing else is retried.
 
 ### Images
 
 - `imageNetwork: { mode: 'browser', origin, domains }`: Image domains and subdomains are independent of site cookie permissions. `origin` may belong to a site or image domain. Requests use HTTPS 443 and allowed headers, reuse the browser site session for same-origin images when origin belongs to a declared site domain; cross-origin images, external image origins and video requests omit credentials, and allow redirects between authorized image domains. The 20 MiB limit, decryption, format checks, decoding and per-site cache remain. Without this declaration, native image transport is used. Browser redirect support depends on the platform; see media permissions.
-- `imageDecrypt` declares AES-CBC with UTF-8 key and IV, without domain lists. Plain images pass through; other content is decrypted and must pass image-format validation before caching.
+- `imageDecrypt` supports five modes without domain lists: AES-CBC with fixed UTF-8 `key`/`iv` (strict PKCS#7), cyclic XOR (`type: 'xor'`, 1–256 byte UTF-8 key; with `bytes` omitted, Base64 text is XORed in full, while a present `bytes` XORs only the first N bytes of raw binary), and the `base:<key>:<mime>:<urlsafe-base64-ct>` envelope (`type: 'base-envelope'`, SHA-256 derived AES-256-ECB/PKCS#7). When present (including `null`), `bytes` must be an integer from 1 to 20971520; non-integers, non-number types or out-of-range values are invalid configuration. Plain images pass through; other content is decrypted and must pass image-format validation before caching.
+- `aes-cbc-file` — Hash the UTF-8 part of the final URL path segment before the first dot with MD5. Use the raw 16-byte digest as both the AES-128-CBC key and IV.
+- `aes-ecb` — Use a fixed UTF-8 key of 16, 24 or 32 bytes. Both modes default to `padding: "pkcs7"`. With `padding: "none"`, the ciphertext length must be a multiple of 16 bytes.
 
 ```js
 imageDecrypt: {
@@ -268,7 +274,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### Isolation and security
 
-- Each plugin runs in its **own** JS environment (its own headless WebView), so plugins can't see each other's globals; the native bridge knows which environment called it, so a script can't impersonate another plugin.
+- Each plugin runs in its **own** JS environment (its own QuickJS engine on Android, Apple and Web; its own headless WebView2 on Windows), so plugins can't see each other's globals; the native bridge knows which environment called it, so a script can't impersonate another plugin.
 - Each plugin has its **own cookie jar**: its requests carry and store only its own cookies.
 - Secure cookies are never sent over HTTP. Opening verification pages and importing browser cookies are checked against the installed plugin's `domains`, keeping available security attributes and expiry. Clearing a site's cookies or uninstalling also closes its browser session and clears that site's browser cookies; browser cookies are shared by the system, so plugins declaring the same site are affected by that clean-up.
 - `domains` declares which sites a plugin belongs to (registrable domains, subdomains included). Only these sites' cookies sync with the built-in browser (shared by Cloudflare verification and web sign-in), and `network.origin` in browser mode must belong to them. If omitted, they're derived from `homepage`, `network.origin` and `account.cookieUrl/loginUrl`.
@@ -348,6 +354,10 @@ Implement `searchSuggestions(keyword, context = {})` to export `capabilities.sea
 
 `interaction(workId, {type, value}) → [{type, value, canUnset?}]` · `type: like | favorite | rating`
 
+- `favorites({folder?, page, cursor?}) → {items, hasNext, cursor?}` Pages through the current account’s favorites. Omit the folder to list all favorites.
+- `favoriteFolders() → [{id, name}]` Returns folder names and string IDs.
+- `favoriteTarget: true` · `interaction(workId, {type: 'favorite', value: true, folder})` Declare this with the interaction method to select a folder. Return the same `folder` in the favorite state after server verification.
+
 `detail.relatedSections` groups recommendations by their actual relationship. `related(workId, {page, cursor})` returns a `WorkPage`; omit credentials from cursors. Use `resolveLink(id)` only for a declared site share link and return the canonical work ID.
 
 ### Lists: `feed` / `search`
@@ -422,9 +432,9 @@ Returns `[{ quality: 1080, label: '1080P', url, headers?, format?, preferred?, f
 - Multi-episode videos return `[{ id, title }]` in play order from `detail(id).chapters`; each `id` must be stable, never a quality or temporary media URL. The app uses the same ID to pick episodes, store progress, download and resume, and calls `videos(id, episodeId)` for each episode. Single videos use `singleChapterId`, or `'_'` if absent.
 - Without `format`, playback and download treat the link as direct MP4. HLS must return `format: 'hls'` and declare the `media` permission.
 - `type: 'video', category: 'live'` identifies public live streams in 3D, with image-only home and domain cards. `videos()` returns the current public room's HLS; never fabricate playable results for private, paid or offline rooms. Playback uses rolling playlists without VOD resume positions or downloads. Recording requires an explicit user action and saves only segments newer than the initial live window. It ends on stop or app exit and never resumes after restart. An independent media session and background task validate and decrypt each segment and commit a complete local playlist. Reconnection resolves fresh media; encoding boundaries and long recordings may start new parts. Previously committed content survives failure. Only muxed MPEG-TS is supported; MAP/fMP4, low-latency PART, BYTERANGE and GAP are unsupported.
-- VOD requires a complete, continuous MPEG-TS or fMP4 playlist with `#EXT-X-ENDLIST`. fMP4 accepts one `#EXT-X-MAP` initialization segment before media segments; changing initialization segments and byte ranges are unsupported. Initialization and media segments are authorized, validated and rewritten locally; offline playback and export retain the initialization segment. Live streams still require MPEG-TS and accept rolling playlists and discontinuities. Both decrypt `METHOD=AES-128`, `KEYFORMAT=identity` with CBC/PKCS7 and exactly 16-byte keys. Media IVs are explicit or sequence-derived; encrypted initialization segments require an explicit IV. Keys stay in session memory. SAMPLE-AES, other KEYFORMATs, BYTERANGE and GAP are unsupported; VOD also rejects discontinuities. Non-standard `#EXT-X-TOKEN` tags are removed.
+- VOD requires a complete MPEG-TS or fMP4 playlist with `#EXT-X-ENDLIST`. fMP4 accepts one `#EXT-X-MAP` initialization segment before media segments; changing initialization segments and byte ranges are unsupported. Initialization and media segments are authorized, validated and rewritten locally; offline playback and export retain the initialization segment. Both VOD and live streams accept `#EXT-X-DISCONTINUITY`: native playback rebuilds the remux context and init segment per epoch on discontinuity, and live streams register each refresh independently and retain the current and previous windows. Both decrypt `METHOD=AES-128`, `KEYFORMAT=identity` with CBC/PKCS7 and exactly 16-byte keys. Media IVs are explicit or sequence-derived; encrypted initialization segments require an explicit IV. Keys stay in session memory. SAMPLE-AES, other KEYFORMATs, BYTERANGE and GAP are unsupported. Non-standard `#EXT-X-TOKEN` tags are removed.
 - HLS playlists and MPEG-TS segments support PNG `roUd` wrapping (raw or zlib-compressed). Unwrapping precedes parsing, validation or decryption, with decoded limits of 2 MiB per playlist and 32 MiB per segment. Plugins still return `format: 'hls'`; no extra permissions are required.
-- Playback uses a random port bound to `127.0.0.1` and a random token, serving verified segments on demand from a limited URL registry; closing the session cancels requests. HLS offline downloads are Android-only for now: each segment is verified and its SHA-256 saved, downloads can resume and be cancelled, and MPEG-TS is finally muxed with Media3 while fMP4 retains its initialization and media segments in order — only complete files reach the offline library.
+- Playback uses a random port bound to `127.0.0.1` and a random token, serving verified segments on demand from a limited URL registry; closing the session cancels requests. Native offline downloads verify each segment and record its SHA-256, support resume and cancellation, and mux single-track MPEG-TS into fMP4 with a `sidx` segment index for seeking; if `#EXT-X-DISCONTINUITY` changes initialization parameters incompatibly, downloads fall back to a decrypted local `.m3u8` playlist and TS segments. fMP4 retains its initialization and media segments in order, and only complete files reach the offline library.
 
 ### Novels: `textChapter`
 
@@ -445,6 +455,8 @@ async textChapter(id, chapterId) {
 ### Online games: `onlineGame`
 
 Online game plugins declare `type: 'game', category: 'onlineGame'`; works set `mediaKind: 'game'`. On play, `onlineGame(workId)` returns `{kind: 'html', url, storageId?}`; Flash returns `{kind: 'flash', url, player, storageId?}`, with a SWF URL and a Ruffle script on the same host. URLs must use HTTPS on port 443 without credentials. `storageId` is the stable site-specific game identity, falling back to workId, and must not contain credentials.
+
+On Web, the optional `resourceDomains` array can list up to 32 domains for game subresources. The existing navigation permissions still apply to the main document and iframes.
 
 
 ### Games: `gameResources` / `resolveGameResource`
@@ -704,7 +716,7 @@ node tools/publish_sources.mjs --commit '<SHA>' --channel metadata --output '<�
 
 Implementing `comments` automatically exports `capabilities.comments`; `resolveContentLink` and `searchLink` export their matching capabilities. Declare only verified read operations. The comment interface does not post comments or replies, vote, or report content.
 
-Official comment adapters include Reddit, myfans, Fansly, GalgameX, XVideos, Pornhub Shorties, PicACG, SpankBang, X / Twitter and Telegram; readable content remains subject to the original site's permissions. X / Twitter and Telegram require sign-in, and Telegram supports posts with discussions enabled. Preserve the exact original comment link for attachments that cannot be displayed directly.
+Official comment adapters include Reddit, MRDS, myfans, Fansly, GalgameX, XVideos, Pornhub Shorties, PicACG, SpankBang, X / Twitter and Telegram; readable content remains subject to the original site's permissions. X / Twitter and Telegram require sign-in, and Telegram supports posts with discussions enabled. Preserve the exact original comment link for attachments that cannot be displayed directly.
 
 ```js
 // WorkItem / WorkDetail / SubscriptionPost: { ..., commentsAvailable?: boolean }
@@ -729,6 +741,12 @@ searchLink(url, request) // WorkPage
 `Park.comments.html(html, baseUrl)` produces safe body parts, retaining text, line breaks, links, images and quotes while removing executable content. `Park.comments.text(text)` splits explicit HTTP(S) URLs from plain text. `Park.comments.url(value, baseUrl)` returns a valid HTTP(S) URL or null. Avatar, profile and body URLs must not contain userinfo. The framework renders structured data and never executes site HTML. Plugins still parse site fields and send requests through `this.http`.
 
 `resolveContentLink` recognizes exact hosts and verified paths and parameters; return null for unrelated targets. Use `type: 'work'` for works, `type: 'search'` for original-site searches and optionally `type: 'external'` for other safe pages. Profiles, comment anchors, dates, floor numbers and playback timestamps are not work IDs. `searchLink` receives the complete original URL and returns the existing WorkPage format while preserving keywords, filters, categories and pagination. Do not discard parameters by extracting only keywords, or access write endpoints. Unrecognized links retain an option to open the original page.
+
+## Read-only timed comments
+
+`capabilities.danmaku` · `danmaku(workId, {episodeId, context})` → `{items: [{id, time, text, likes?}]}`
+
+Built-in video players request messages by work and episode only after the viewer enables them. Time is in seconds from the start of the episode. Return at most 10,000 messages with stable string IDs and plain text of up to 256 UTF-16 code units. Throw on failure. The host sorts by time, removes duplicates and shows up to four messages at once.
 
 ## Read-only live chat
 
@@ -766,7 +784,7 @@ liveChatEvent(state, event) {
 - Match the source image roles: `images` accepts a single URL string or `{url, thumbnail?}`. `url` is the large image opened by the viewer; `thumbnail` is the source thumbnail displayed in the preview grid. A single address serves both roles when no separate size exists. Deduplicate by large-image URL while retaining its thumbnail, with at most 100 entries. Both addresses undergo the same HTTPS validation. Use source list covers for lists and source detail covers for details; do not guess filenames or bypass membership restrictions. Image objects require app 0.11.0 or later.
 - `metadataMagnets(id)` returns up to 500 `{url, name, size?, date?, tags?: string[]}` entries. Only valid `magnet:?xt=urn:btih:...` URLs are accepted and entries are deduplicated by content hash. Information and magnets load and retry separately; changing work or provider or closing cancels old requests. Copying and external opening require user actions. Search JAV sites uses the real code for in-app JAV aggregate search.
 
-`browseLayout: 'list'` or `'grid'` controls site browsing, categories, filtered results and site search. Novels default to text lists; article and community feeds retain their own presentation. Real audio folders retain their hierarchy. Home and domain pages always use cards; missing covers use content icons.
+`browseLayout: 'list'` or `'grid'` controls site browsing, categories, filtered results and site search. Novels default to text lists; article and community feeds retain their own presentation. Real audio folders retain their hierarchy. Home and domain pages show one horizontal row per site. Without a cover, novels use a typeset title, audio uses a compact card, and other works use a media icon.
 
 
 Read form actions, hidden fields, pagination and redirects from the site without fixed path, field or parameter allow-lists. Native media headers use `requestHeaders: {'x-cdn-auth': {scope: 'playback-origin'}}`; values apply only to authorized resources at the current playback origin, regardless of extension.
@@ -774,3 +792,5 @@ Read form actions, hidden fields, pagination and redirects from the site without
 ## Tavern
 
 A tavern source declares `type: 'tavern', category: 'tavern'` and returns list items with `mediaKind: 'tavern'` and `tavernKind: 'character' | 'lorebook'`. Implementing `tavernAsset(id)` exports that capability. Return a complete JSON object as `{kind, format: 'json', data}`, or a PNG containing standard card metadata as `{kind: 'character', format: 'png', url}`. The URL and every redirect must use credential-free public HTTPS within declared domains; the limit is 12 MiB. Do not return a cover-only image or execute external scripts.
+
+Clients using the shared Rust service and the Web server also accept character cards as `{kind: 'character', format: 'charx', url}`. They read the root `card.json` and save it as a JSON character card. The archive is streamed to a temporary file with a 192 MiB limit. The extracted card is limited to 12 MiB.

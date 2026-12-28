@@ -1,6 +1,6 @@
-use std::{collections::HashMap, sync::Arc};
 use crate::{ProgressStore, StorageError};
 use park_storage::dictionaries;
+use std::{collections::HashMap, sync::Arc};
 
 impl From<dictionaries::Error> for StorageError {
     fn from(err: dictionaries::Error) -> Self {
@@ -16,14 +16,23 @@ impl ProgressStore {
     pub fn dictionary_inventory(&self) -> Result<String, StorageError> {
         Ok(dictionaries::inventory(&self.root)?.to_string())
     }
-    pub fn installed_dictionary(&self, source: String, locale: String) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(dictionaries::installed(&self.root,&source,&locale)?)
+    pub fn installed_dictionary(
+        &self,
+        source: String,
+        locale: String,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(dictionaries::installed(&self.root, &source, &locale)?)
     }
-    pub fn install_dictionary(&self, source: String, locale: String, bytes: Vec<u8>) -> Result<(), StorageError> {
-        Ok(dictionaries::install(&self.root,&source,&locale,&bytes)?)
+    pub fn install_dictionary(
+        &self,
+        source: String,
+        locale: String,
+        bytes: Vec<u8>,
+    ) -> Result<(), StorageError> {
+        Ok(dictionaries::install(&self.root, &source, &locale, &bytes)?)
     }
     pub fn remove_dictionary(&self, source: String, locale: String) -> Result<(), StorageError> {
-        Ok(dictionaries::remove(&self.root,&source,&locale)?)
+        Ok(dictionaries::remove(&self.root, &source, &locale)?)
     }
 }
 
@@ -58,18 +67,81 @@ pub fn normalized_search_text(text: String) -> String {
     park_domain::normalized_search_text(&text)
 }
 
+#[uniffi::export]
+pub fn traditional_to_simplified(text: String) -> String {
+    park_domain::traditional_to_simplified(&text)
+}
+
 #[derive(uniffi::Object)]
 pub struct CopyCatalog(park_domain::LocalizedCopy);
 
 #[derive(uniffi::Object)]
 pub struct SearchDictionary(park_domain::TagDictionary);
 
+#[derive(uniffi::Record)]
+pub struct DictionaryTerm {
+    pub name: String,
+    pub namespace: String,
+}
+
+struct DictionarySlot {
+    source: String,
+    locale: String,
+    digest: [u8; 32],
+    value: std::sync::OnceLock<Option<Arc<SearchDictionary>>>,
+}
+
 #[uniffi::export]
 impl SearchDictionary {
     #[uniffi::constructor]
-    pub fn new(bytes: Vec<u8>, source: String, locale: String) -> Result<Arc<Self>, PreferenceError> {
-        park_domain::TagDictionary::parse(&bytes, &source, &locale)
-            .map(|dictionary| Arc::new(Self(dictionary))).ok_or(PreferenceError::InvalidPreferences)
+    pub fn new(
+        bytes: Vec<u8>,
+        source: String,
+        locale: String,
+    ) -> Result<Arc<Self>, PreferenceError> {
+        use sha2::{Digest, Sha256};
+        use std::{
+            collections::VecDeque,
+            sync::{LazyLock, Mutex, OnceLock},
+        };
+        // Content identity also invalidates a same-version replacement or a restored pack.
+        static CACHE: LazyLock<Mutex<VecDeque<Arc<DictionarySlot>>>> =
+            LazyLock::new(Mutex::default);
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(PreferenceError::InvalidPreferences);
+        }
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let slot = {
+            let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+            let hit = cache
+                .iter()
+                .position(|s| s.digest == digest && s.source == source && s.locale == locale);
+            let slot = hit.and_then(|i| cache.remove(i)).unwrap_or_else(|| {
+                Arc::new(DictionarySlot {
+                    source,
+                    locale,
+                    digest,
+                    value: OnceLock::new(),
+                })
+            });
+            cache.push_front(slot.clone());
+            cache.truncate(4);
+            slot
+        };
+        slot.value
+            .get_or_init(|| {
+                park_domain::TagDictionary::parse(&bytes, &slot.source, &slot.locale)
+                    .map(|d| Arc::new(Self(d)))
+            })
+            .clone()
+            .ok_or(PreferenceError::InvalidPreferences)
+    }
+
+    pub fn translations(&self, terms: Vec<DictionaryTerm>) -> Vec<Option<String>> {
+        terms
+            .into_iter()
+            .map(|term| self.translation(term.name, term.namespace))
+            .collect()
     }
 
     pub fn suggestions(&self, query: String) -> String {
@@ -117,7 +189,14 @@ impl ContentFilter {
     pub fn first_match(&self, title: String, tags: Vec<String>) -> Option<String> {
         self.0.first_match(&title, &tags)
     }
-    pub fn work_match(&self,source:String,id:String,title:String,tags:Vec<String>,authors:Vec<String>)->Option<String>{
-        self.0.work_match(&source,&id,&title,&tags,&authors)
+    pub fn work_match(
+        &self,
+        source: String,
+        id: String,
+        title: String,
+        tags: Vec<String>,
+        authors: Vec<String>,
+    ) -> Option<String> {
+        self.0.work_match(&source, &id, &title, &tags, &authors)
     }
 }

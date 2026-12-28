@@ -12,6 +12,7 @@ import ParkCore
   let back: () -> Void
   @State private var bundle: LibraryBundle?
   @State private var parents: [String] = []
+  @StateObject private var voiceTimeline=VoiceSequenceState()
   @State private var playOnOpen = true
   @State private var selected: BundleEntry?
   @State private var attempt = 0
@@ -59,7 +60,7 @@ import ParkCore
           } else if failed {
             Text(tr("离线文件不可用，请检查存储位置后重试"))
             Button(tr("重试")) { attempt += 1 }
-          } else { ProgressView() }
+          } else { ParkPageLoading() }
         }
       }
     }.task(id: attempt) {
@@ -96,9 +97,10 @@ import ParkCore
       let siblings = bundle.siblings(of: node)
       let captions = siblings.entries.first(where: { $0.id == node.id }).map { siblings.subtitles(for: $0) } ?? []
       MovieReader(key: key, title: node.name, incognito: incognito || bundle.contents.kind != "voice",
-        showBack: true, tr: tr, back: { selected = nil; playOnOpen = true }, bundle: bundle.key, captions: captions,
+        showBack: true, tr: tr, back: { selected = nil; voiceTimeline.clear(); playOnOpen = true }, bundle: bundle.key, captions: captions,
         tracks: bundle.contents.kind == "voice" ? siblings.entries.filter(\.playable) : [],
-        playOnOpen: playOnOpen, selectTrack: { track, resume in
+        playOnOpen: playOnOpen, voiceInfo:bundle.contents.kind=="voice" ? VoiceWorkInformation(title:work.title):nil,
+        voiceTimeline:voiceTimeline,voiceCaptions:{siblings.subtitles(for:$0)},selectTrack: { track, resume in
           playOnOpen = resume
           selected = bundle.contents.entries.first(where: { $0.id == track.id })
         }).id(key)
@@ -164,7 +166,7 @@ import ParkCore
     Group {
       if let text { ScrollView { Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
       else if failed { Button(tr("重试")) { attempt += 1 } }
-      else { ProgressView() }
+      else { ParkPageLoading() }
     }.task(id: attempt) {
       do {
         failed = false

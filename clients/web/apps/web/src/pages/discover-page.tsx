@@ -1,15 +1,15 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, StatusMessage, confirmAction, showToast } from '@hentai-park/design-system';
-import { api, historyScopeKey, type ApiWork, type Source } from '../api.js';
+import { api, historyScopeKey, type ApiWork, type HistoryEntry, type Source } from '../api.js';
 import { SourceCatalog, navigateClick } from '../app/app-context.js';
-import { FeatureIcon, categoryInScope, categoryLabels, domainHref, domainOrder } from '../browse-ui.js';
-import { clearBrowseSessions } from '../browse-session-cache.js';
-import { clearCoverImages } from '../cover-image.js';
+import { FeatureIcon, NavigationIcon, categoryInScope, categoryLabels, domainHref, domainOrder } from '../browse-ui.js';
+import { refreshBrowseSessions } from '../browse-session-cache.js';
 import { HomeSourcePicker, useHomePreferences } from '../home-preferences.js';
 import { siteResponseTimes } from '../site-speed.js';
 import { HomeSource } from '../home-source.js';
 import { t } from '../i18n.js';
-import { PageHeader, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
+import { searchable as searchCandidates } from '../search-scope.js';
+import { PageHeader, PageLoading, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
 import { usePreferences } from '../preferences.js';
 import { SearchBox } from '../shared/search-combobox.js';
 import { WorkCard } from '../shared/work-card.js';
@@ -44,6 +44,27 @@ export function DiscoverPage({
     : ['image', 'video', 'voice', 'other'].includes(savedMedia)
       ? savedMedia
       : 'all';
+
+  const [mobilePanel, setMobilePanel] = useState<'tools' | 'search'>();
+  const filters = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const area = filters.current;
+    if (!area) return;
+    const reveal = () => {
+      for (const item of area.querySelectorAll<HTMLElement>('.segmented-tab.active')) {
+        const strip = item.parentElement!;
+        const box = strip.getBoundingClientRect();
+        const current = item.getBoundingClientRect();
+        if (current.left < box.left || current.right > box.right) {
+          strip.scrollBy({ left: current.left + current.width / 2 - box.left - box.width / 2 });
+        }
+      }
+    };
+    const observer = new ResizeObserver(reveal);
+    for (const strip of area.querySelectorAll('.segmented-tabs')) observer.observe(strip);
+    reveal();
+    return () => observer.disconnect();
+  }, [dimension, media, prefs.ready]);
 
   const ordered = Array.isArray(prefs.settings.domainOrder) ? (prefs.settings.domainOrder as string[]) : [];
   const selected = Array.isArray(prefs.settings.homeCategories) ? (prefs.settings.homeCategories as string[]) : [];
@@ -139,8 +160,9 @@ export function DiscoverPage({
     !hiddenHistory.includes(historyScopeKey(entry)) && !(work && isWorkBlocked(work, prefs.settings)),
   );
 
-  const removeHistory = async (key: string, title: string) => {
+  const removeHistory = async (entry: HistoryEntry, title: string) => {
     if (removingHistory) return;
+    const key = historyScopeKey(entry);
     setRemovingHistory(key);
     try {
       if (!await confirmAction({
@@ -149,7 +171,7 @@ export function DiscoverPage({
         confirmLabel: t('删除'),
         danger: true,
       })) return;
-      await api.deleteHistoryEntries([key]);
+      await api.deleteHistoryEntries([entry]);
       setHiddenHistory((value) => [...value, key]);
       window.dispatchEvent(new Event('hp:invalidate'));
     } catch (error) {
@@ -163,12 +185,20 @@ export function DiscoverPage({
     const track = continueTrack.current;
     if (!track) return;
     const card = track.querySelector<HTMLElement>('.work-card, .continue-card');
-    const update = () => {
-      setHistoryEdges({
-        start: Math.abs(track.scrollLeft) < 2,
-        end: Math.abs(track.scrollLeft) + track.clientWidth >= track.scrollWidth - 2,
-        scrollable: track.scrollWidth > track.clientWidth + 2,
-      });
+    let rafId: number | undefined;
+    const updateEdges = () => {
+      rafId = undefined;
+      const nextStart = Math.abs(track.scrollLeft) < 2;
+      const nextEnd = Math.abs(track.scrollLeft) + track.clientWidth >= track.scrollWidth - 2;
+      const nextScrollable = track.scrollWidth > track.clientWidth + 2;
+      setHistoryEdges((prev) =>
+        prev.start === nextStart && prev.end === nextEnd && prev.scrollable === nextScrollable
+          ? prev
+          : { start: nextStart, end: nextEnd, scrollable: nextScrollable },
+      );
+    };
+    const updateLayout = () => {
+      updateEdges();
       if (card && track.parentElement) {
         const bounds = card.getBoundingClientRect();
         track.parentElement.style.setProperty(
@@ -177,56 +207,77 @@ export function DiscoverPage({
         );
       }
     };
-    const observer = new ResizeObserver(update);
+    const onScroll = () => {
+      if (rafId === undefined) rafId = requestAnimationFrame(updateEdges);
+    };
+    const observer = new ResizeObserver(updateLayout);
     observer.observe(track);
     if (card) observer.observe(card);
-    track.addEventListener('scroll', update, { passive: true });
-    update();
+    track.addEventListener('scroll', onScroll, { passive: true });
+    updateLayout();
     return () => {
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
       observer.disconnect();
-      track.removeEventListener('scroll', update);
+      track.removeEventListener('scroll', onScroll);
     };
   }, [visibleHistory.length, sitesOnly]);
 
-  const sourcePositions = new Map(homePreferences.order.map((source, index) => [source, index]));
-  const responseTimes = siteResponseTimes();
-  const baselinePositions = new Map(
-    (sources.data ?? knownSources).map((source, index) => [source.source, source.defaultOrder ?? index]),
-  );
-  const enabled = (sources.data ?? knownSources)
-    .filter((item) => item.installed !== false && item.enabled)
-    .sort(
-      (a, b) =>
-        (responseTimes?.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
-          (responseTimes?.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
-        (sourcePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
-          (sourcePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
-        (baselinePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
-          (baselinePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+  // Home grouping is a display preference. Do not alter the plugin or the work category.
+  const rawSources = sources.data ?? knownSources;
+  const grouping = prefs.settings.homeSourceDomains as Record<string, string> | undefined;
+  const categoryOf = (item: { source: string; manifest?: Record<string,unknown> }) => {
+    const group = grouping?.[item.source];
+    return group && domainOrder.includes(group) ? group : String(item.manifest?.category ?? 'other');
+  };
+  const enabled = useMemo(() => {
+    const sourcePositions = new Map(homePreferences.order.map((source, index) => [source, index]));
+    const responseTimes = siteResponseTimes();
+    const baselinePositions = new Map(
+      rawSources.map((source, index) => [source.source, source.defaultOrder ?? index]),
     );
-  const selectedSources = enabled.filter((item) => scopeCategories.includes(String(item.manifest?.category ?? 'other')));
-  const metadataSources = enabled.filter((item) => {
-    const manifest = item.manifest ?? {};
-    const cap = manifest.capabilities as Record<string, unknown> | undefined;
-    return (
-      (manifest.metadataOnly === true || (manifest.rankingOnly === true && cap?.metadataDetail === true)) &&
-      (scopeCategories.includes(String(manifest.category)) ||
-        (Array.isArray(manifest.rankings) &&
-          manifest.rankings.some((board: { category?: string }) => scopeCategories.includes(board.category ?? ''))))
-    );
-  });
-  const utilitySources = selectedSources.filter(
-    (item) => item.manifest?.rankingOnly === true || item.manifest?.reverseSearchOnly === true,
+    return rawSources
+      .filter((item) => item.installed !== false && item.enabled)
+      .sort(
+        (a, b) =>
+          (responseTimes?.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+            (responseTimes?.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
+          (sourcePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+            (sourcePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
+          (baselinePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+            (baselinePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+      );
+  }, [rawSources, homePreferences.order]);
+  const scopeCategorySet = useMemo(() => new Set(scopeCategories), [scopeCategories]);
+  const selectedSources = useMemo(
+    () => enabled.filter((item) => scopeCategorySet.has(categoryOf(item))),
+    [enabled, scopeCategorySet, grouping],
   );
-  const searchable = selectedSources.filter((item) => {
-    const cap = item.manifest?.capabilities as Record<string, unknown> | undefined;
-    return !item.manifest?.metadataOnly && cap?.search === true;
-  });
-
-  const search = (query: string) => {
+  const metadataSources = useMemo(
+    () =>
+      enabled.filter((item) => {
+        const manifest = item.manifest ?? {};
+        const cap = manifest.capabilities as Record<string, unknown> | undefined;
+        return (
+          (manifest.metadataOnly === true || (manifest.rankingOnly === true && cap?.metadataDetail === true)) &&
+          (scopeCategorySet.has(String(manifest.category)) ||
+            (Array.isArray(manifest.rankings) &&
+              manifest.rankings.some((board: { category?: string }) => scopeCategorySet.has(board.category ?? ''))))
+        );
+      }),
+    [enabled, scopeCategorySet],
+  );
+  const utilitySources = useMemo(
+    () => selectedSources.filter((item) => item.manifest?.rankingOnly === true || item.manifest?.reverseSearchOnly === true),
+    [selectedSources],
+  );
+  const searchable = useMemo(() => searchCandidates(selectedSources, 'all'), [selectedSources]);
+  const excluded = Array.isArray(prefs.settings.aggregateExcluded) ? prefs.settings.aggregateExcluded : [];
+  const participants = searchable.filter(site => !excluded.includes(site.source));
+  const search = (query: string, keywords?: string[]) => {
     const next = new URLSearchParams({ q: query });
-    if (category) next.set('category', category);
-    if (dimension !== 'all' || media !== 'all') {
+    if (keywords) next.set('keywords', JSON.stringify(keywords));
+    // Home groups can override a site's native category. Preserve the displayed scope by identity.
+    if (category || selected.length || dimension !== 'all' || media !== 'all') {
       for (const item of searchable) next.append('sources', item.source);
     }
     navigate('/search?' + next);
@@ -236,11 +287,9 @@ export function DiscoverPage({
     if (refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off') return;
     setRefreshing(true);
     try {
-      const result = await api.discovery({ categories: scope, refresh: true });
-      clearBrowseSessions();
-      clearCoverImages();
+      const partial = await refreshBrowseSessions();
       setRetries((v) => v + 1);
-      if (result.sources.some(source => source.status === 'error')) showToast(t('部分站点暂不可用'), 'danger');
+      if (partial) showToast(t('部分站点暂不可用'), 'danger');
       else showToast(t('已刷新推荐内容'), 'success');
     } catch (error) {
       showToast(errorMessage(error), 'danger');
@@ -256,39 +305,56 @@ export function DiscoverPage({
     (item) => (item.manifest?.capabilities as Record<string, unknown> | undefined)?.reverseSearch === true,
   );
 
+  const domainStrip = useRef<HTMLElement>(null);
   const domainNav = (
-    <nav className="domain-nav" aria-label={t('内容领域')}>
-      {!category ? (
-        <a href="/subscriptions" onClick={(event) => navigateClick(event, navigate, '/subscriptions')}>
-          {t('订阅')}
-        </a>
-      ) : (
-        <a href={destination()} onClick={(event) => navigateClick(event, navigate, destination())}>
-          {t('全部')}
-        </a>
-      )}
-      {categories.map((value) => (
+    <nav ref={domainStrip} className="domain-nav" aria-label={t('内容领域')}>
+      <div className="domain-tabs">
+        {!category && !sitesOnly ? (
+          <a className="mobile-browse-only active" aria-current="page" href={destination()}
+            onClick={(event) => navigateClick(event, navigate, destination())}>{t('全部')}</a>
+        ) : null}
+        {!category ? (
+          <a href="/subscriptions" onClick={(event) => navigateClick(event, navigate, '/subscriptions')}>
+            {t('订阅')}
+          </a>
+        ) : (
+          <a href={destination()} onClick={(event) => navigateClick(event, navigate, destination())}>
+            {t('全部')}
+          </a>
+        )}
+        {categories.map((value) => (
+          <a
+            key={value}
+            className={category === value ? 'active' : ''}
+            aria-current={category === value ? 'page' : undefined}
+            href={destination(value)}
+            onClick={(event) => navigateClick(event, navigate, destination(value))}
+          >
+            {t(categoryLabels[value] ?? value)}
+          </a>
+        ))}
+        {category ? (
+          <a href="/subscriptions" onClick={(event) => navigateClick(event, navigate, '/subscriptions')}>
+            {t('订阅')}
+          </a>
+        ) : null}
+      </div>
+      {!category && !sitesOnly ? (
         <a
-          key={value}
-          className={category === value ? 'active' : ''}
-          aria-current={category === value ? 'page' : undefined}
-          href={destination(value)}
-          onClick={(event) => navigateClick(event, navigate, destination(value))}
+          className="all-sites-entry"
+          href={destination(undefined, true)}
+          onClick={(event) => navigateClick(event, navigate, destination(undefined, true))}
         >
-          {t(categoryLabels[value] ?? value)}
-        </a>
-      ))}
-      {category ? (
-        <a href="/subscriptions" onClick={(event) => navigateClick(event, navigate, '/subscriptions')}>
-          {t('订阅')}
+          {t('全部站点')} <span>{selectedSources.length} {t('个站点')}</span>
         </a>
       ) : null}
     </nav>
   );
 
   useEffect(() => {
-    document
-      .querySelector<HTMLElement>('.domain-nav [aria-current="page"]')
+    if (!category) return;
+    domainStrip.current
+      ?.querySelector<HTMLElement>('[aria-current="page"]')
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [category, dimension, media]);
 
@@ -316,14 +382,25 @@ export function DiscoverPage({
         {prefs.error}
         <button className="chip" onClick={() => window.dispatchEvent(new Event('hp:invalidate'))}>{t('重试')}</button>
       </StatusMessage>
-    ) : <p role="status">{t('加载中')}</p>;
+    ) : <PageLoading />;
   }
   return (
     <DiscoveryTranslation.Provider value={sitesOnly ? null : translation}>
       <PageHeader
         title={sitesOnly ? t('全部站点') : category ? t(categoryLabels[category] ?? category) : t('发现')}
-        description={category ? undefined : t('按内容领域发现，前往喜欢的站点继续浏览。')}
       >
+        {!sitesOnly && searchable.length > 0 ? (
+          <button type="button" className="mobile-browse-only" aria-label={t('搜索')}
+            aria-expanded={mobilePanel === 'search'}
+            onClick={() => setMobilePanel(mobilePanel === 'search' ? undefined : 'search')}>
+            <NavigationIcon name="/search" />
+          </button>
+        ) : null}
+        <button type="button" className="mobile-browse-only" aria-label={t('内容范围与媒体筛选') + ' · ' + t('更多')}
+          aria-expanded={mobilePanel === 'tools'} data-filtered={dimension !== 'all' || media !== 'all'}
+          onClick={() => setMobilePanel(mobilePanel === 'tools' ? undefined : 'tools')}>
+          <NavigationIcon name="scope" />
+        </button>
         {!sitesOnly ? (
           <button type="button" className="chip" disabled={refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off'} onClick={() => void refreshHome()}>
             {refreshing ? t('正在刷新…') : t('刷新推荐')}
@@ -355,7 +432,16 @@ export function DiscoverPage({
         ) : null}
       </PageHeader>
 
-      <div className="filter-row" style={{ marginBottom: 14 }} role="toolbar" aria-label={t('内容范围与媒体筛选')}>
+      <div ref={filters} data-panel={mobilePanel} className="filter-row discovery-filters" role="group" aria-label={t('内容范围与媒体筛选')}>
+        {(dimension !== 'all' || media !== 'all') && (
+          <button type="button" className="chip" onClick={() => {
+            void prefs.save({ homeDimension: 'all', homeMedia: 'all' });
+            const query = new URLSearchParams(window.location.search);
+            query.delete('dimension');
+            query.delete('media');
+            navigate((sitesOnly ? '/sites' : category ? domainHref(category) : '/discover') + (query.size ? '?' + query : ''));
+          }}>{t('重置')}</button>
+        )}
         <div className="segmented-tabs" style={{ marginBottom: 0 }}>
           {(
             [
@@ -398,11 +484,20 @@ export function DiscoverPage({
         </div>
       </div>
 
+      {!sources.loading && !sources.error && !selectedSources.length ? (
+        <>
+          <EmptyState title={t('当前范围没有启用的站点')} detail={t('前往站点管理，安装或启用内容来源')} />
+          <a className="primary-link" href="/sources" onClick={(event) => navigateClick(event, navigate, '/sources')}>
+            {t('管理站点')}
+          </a>
+        </>
+      ) : null}
       {category ? domainNav : null}
 
       {!sitesOnly && searchable.length ? (
-        <div className="discovery-search">
-          <SearchBox navigate={navigate} onSearch={search} />
+        <div className="discovery-search" data-expanded={mobilePanel === 'search'}>
+          <SearchBox navigate={navigate} historyCategory={category} onSearch={search}
+            suggestionSources={participants.map(item => item.source)} />
           <p className="muted">
             {category
               ? t(categoryLabels[category] ?? category)
@@ -419,7 +514,7 @@ export function DiscoverPage({
                       ? '音声'
                       : '其他',
             )}{' '}
-            · {searchable.length} {t('个站点')}
+            · {t('参与搜索的站点')} {participants.length} / {searchable.length}
           </p>
         </div>
       ) : null}
@@ -440,11 +535,15 @@ export function DiscoverPage({
             <h2>{t('继续看')}</h2>
             {visibleHistory.length > 1 ? (
               <div className="shelf-actions history-header-arrows">
-                <button className="chip" onClick={() => moveHistory(-1)} aria-label={t('向前浏览')}>
-                  {t('上一页')}
+                <button className="chip" onClick={() => moveHistory(-1)} aria-label={t('向前浏览')} disabled={historyEdges.start}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                    <path d="M20 12H4m7-7-7 7 7 7" />
+                  </svg>
                 </button>
-                <button className="chip" onClick={() => moveHistory(1)} aria-label={t('向后浏览')}>
-                  {t('下一页')}
+                <button className="chip" onClick={() => moveHistory(1)} aria-label={t('向后浏览')} disabled={historyEdges.end}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                    <path d="M4 12h16m-7-7 7 7-7 7" />
+                  </svg>
                 </button>
               </div>
             ) : null}
@@ -510,7 +609,7 @@ export function DiscoverPage({
                     openHref={href}
                     compact
                     progressLabel={progressLabel}
-                    onRemove={() => void removeHistory(historyKey, work.title)}
+                    onRemove={() => void removeHistory(entry, work.title)}
                   />
                 ) : (
                   <article className="continue-card" key={historyKey}>
@@ -521,7 +620,7 @@ export function DiscoverPage({
                       <button
                         className="chip continue-card-remove"
                         type="button"
-                        onClick={() => void removeHistory(historyKey, entry.workTitle ?? entry.workId)}
+                        onClick={() => void removeHistory(entry, entry.workTitle ?? entry.workId)}
                       >
                         {t('移除')}
                       </button>
@@ -539,36 +638,14 @@ export function DiscoverPage({
               onClick={() => moveHistory(1)}
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path d="M4 12h16m-7-7 7 7 7-7" />
+                <path d="M4 12h16m-7-7 7 7-7 7" />
               </svg>
             </button>
           </div>
         </section>
       ) : null}
 
-      {!category ? (
-        <>
-          {!sitesOnly ? (
-            <div className="section-header all-sites-entry">
-              <h2>
-                <a
-                  href={destination(undefined, true)}
-                  onClick={(event) => navigateClick(event, navigate, destination(undefined, true))}
-                >
-                  {t('全部站点')}
-                </a>
-              </h2>
-              <a
-                href={destination(undefined, true)}
-                onClick={(event) => navigateClick(event, navigate, destination(undefined, true))}
-              >
-                {selectedSources.length} {t('个站点')}
-              </a>
-            </div>
-          ) : null}
-          {domainNav}
-        </>
-      ) : null}
+      {!category ? domainNav : null}
 
       {(category || sitesOnly) && metadataSources.length ? (
         <section className="source-role-section" aria-label={t('作品资料')}>
@@ -597,7 +674,7 @@ export function DiscoverPage({
                 visible
                 directory
                 navigate={navigate}
-                renderItem={(work) => <WorkCard work={work} navigate={navigate} cacheScope="cards" />}
+                renderItem={(work,aspect) => <WorkCard work={work} coverAspect={aspect} navigate={navigate} cacheScope="cards" />}
               />
             ))}
           </nav>
@@ -615,7 +692,7 @@ export function DiscoverPage({
                 visible
                 directory
                 navigate={navigate}
-                renderItem={(work) => <WorkCard work={work} navigate={navigate} cacheScope="cards" />}
+                renderItem={(work,aspect) => <WorkCard work={work} coverAspect={aspect} navigate={navigate} cacheScope="cards" />}
               />
             ))}
           </nav>
@@ -624,7 +701,7 @@ export function DiscoverPage({
 
       {scopeCategories.map((value) => {
         const domainSources = selectedSources.filter((item) => {
-          if (String(item.manifest?.category ?? 'other') !== value) return false;
+          if (categoryOf(item) !== value) return false;
           if (sitesOnly) {
             return !item.manifest?.metadataOnly && !item.manifest?.rankingOnly && !item.manifest?.reverseSearchOnly;
           }
@@ -674,7 +751,7 @@ export function DiscoverPage({
             <div id={'domain-sources-' + value}>
               {domainSources.map((item, index) => (
                 <HomeSource
-                  key={JSON.stringify([item.source, item.updatedAt, item.manifest, retries, sitesOnly])}
+                  key={JSON.stringify([item.source, item.updatedAt, item.manifest, sitesOnly])}
                   source={item}
                   visible={!homePreferences.loading && (open || index === 0)}
                   directory={sitesOnly}
@@ -682,7 +759,7 @@ export function DiscoverPage({
                   saving={homePreferences.saving}
                   onToggleHidden={() => void homePreferences.toggleHidden(item.source).catch(() => undefined)}
                   navigate={navigate}
-                  renderItem={(work) => <WorkCard work={work} navigate={navigate} cacheScope="cards" />}
+                  renderItem={(work,aspect) => <WorkCard work={work} coverAspect={aspect} navigate={navigate} cacheScope="cards" />}
                 />
               ))}
             </div>
@@ -690,14 +767,6 @@ export function DiscoverPage({
         );
       })}
 
-      {!sources.loading && !sources.error && !selectedSources.length ? (
-        <>
-          <EmptyState title={t('当前范围没有启用的站点')} detail={t('前往站点管理，安装或启用内容来源')} />
-          <a className="primary-link" href="/sources" onClick={(event) => navigateClick(event, navigate, '/sources')}>
-            {t('管理站点')}
-          </a>
-        </>
-      ) : null}
     </DiscoveryTranslation.Provider>
   );
 }

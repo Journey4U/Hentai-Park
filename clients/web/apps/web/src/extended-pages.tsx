@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { uuid } from './uuid.js';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { AppLocked } from './app-lock.js';
+import { usePageLifecycle } from './native.js';
 import { confirmAction, showToast } from '@hentai-park/design-system';
 import { api, ApiError, request, type MediaTokenRequest } from './api.js';
 import { ContentImage } from './content-controls.js';
@@ -8,6 +11,7 @@ import { TavernAssetEditor } from './tavern-editor.js';
 import { useMediaGrant } from './media-grant.js';
 import { TavernChat } from './tavern-chat.js';
 import { WorldbookTermPacks } from './worldbook-controls.js';
+import { MediaLightboxModal, type LightboxMediaItem } from './shared/media-lightbox.js';
 import { useOpenedSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
@@ -197,9 +201,20 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
   const Heading = standalone ? 'h1' : 'h2';
   const [active, setActive] = useState('');
   const [reveal, setReveal] = useState(false);
+  const [selected, setSelected] = useState<{ source: unknown; postId: unknown; mediaId: string }>();
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const closeGallery = useCallback(() => {
+    setSelected(undefined);
+    const target = opener.current;
+    opener.current = null;
+    requestAnimationFrame(() => {
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    });
+  }, []);
   useEffect(() => {
     setReveal(false);
     setActive('');
+    setSelected(undefined);
   }, [post.source, post.id, post.blocked, post.media]);
   if (post.blocked && !reveal) {
     return (
@@ -212,6 +227,26 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
     );
   }
   const media = Array.isArray(post.media) ? (post.media as Row[]) : [];
+  const gallery: LightboxMediaItem[] = standalone ? media.flatMap((item) => {
+    if ((item.hiddenByPreferences && !reveal) || item.blurred || (post.locked && !item.previewOnly)
+      || (item.type !== 'image' && item.type !== 'video') || !item.mediaAuthorization) return [];
+    return [{ id: String(item.id), type: item.type, authorization: item.mediaAuthorization as MediaTokenRequest,
+      format: typeof item.format === 'string' ? item.format : undefined, caption: item.previewOnly ? t('仅原站公开预览') : undefined }];
+  }) : [];
+  const galleryIndex = selected && selected.source === post.source && selected.postId === post.id
+    ? gallery.findIndex(item => item.id === selected.mediaId) : -1;
+  const openGallery = (mediaId: string, button: HTMLButtonElement) => {
+    opener.current = button;
+    setActive('');
+    setSelected({ source: post.source, postId: post.id, mediaId });
+  };
+  const trigger = (item: Row, image: boolean) => {
+    const index = gallery.findIndex(entry => entry.id === String(item.id));
+    if (index < 0) return null;
+    const label = t('浏览相册') + ' · ' + (index + 1) + ' / ' + gallery.length;
+    return <button type="button" className={image ? 'post-gallery-open' : 'chip'} aria-label={label}
+      onClick={event => openGallery(String(item.id), event.currentTarget)}>{image ? null : label}</button>;
+  };
   return (
     <article className="feed-item" aria-label={String(post.title ?? t('帖子'))}>
       <Heading title={String(post.title ?? post.id)}>{String(post.title ?? post.id)}</Heading>
@@ -240,7 +275,8 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
         ) : (
           <figure className="post-media" key={String(item.id)}>
             {item.type === 'image' ? (
-              <div style={item.blurred ? { filter: 'blur(12px)' } : undefined}>
+              <div className={standalone ? 'post-gallery-target' : undefined} style={item.blurred ? { filter: 'blur(12px)' } : undefined}>
+                {trigger(item, true)}
                 <ContentImage authorization={item.mediaAuthorization as MediaTokenRequest} alt={t('帖子图片')} />
               </div>
             ) : active === String(item.id) ? (
@@ -268,10 +304,14 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
                 </button>
               </>
             )}
+            {item.type === 'video' ? trigger(item, false) : null}
             {item.previewOnly ? <figcaption>{t('仅原站公开预览')}</figcaption> : null}
           </figure>
         ),
       )}
+      {galleryIndex >= 0 ? <MediaLightboxModal open title={String(post.title ?? post.id)} items={gallery} index={galleryIndex}
+        onIndexChange={index => setSelected({ source: post.source, postId: post.id, mediaId: gallery[index]!.id })}
+        onClose={closeGallery} /> : null}
       {(!post.locked && String(post.text ?? '').length > 0) || media.some((item) => !post.locked || item.previewOnly) ? (
         <details className="detail-secondary post-downloads">
           <summary>{t('下载')}</summary>
@@ -739,7 +779,7 @@ export function GameResources({ source, workId, title, online = false }: { sourc
       </p>
       {online ? (
         game ? (
-          <GameSurface game={game} onClose={() => setGame(undefined)} />
+          <GameSurface key={game.gameId} game={game} title={title} onClose={() => setGame(undefined)} />
         ) : (
           <button
             className="primary-link"
@@ -880,50 +920,90 @@ export function GameResources({ source, workId, title, online = false }: { sourc
   );
 }
 
-function GameSurface({ game, onClose }: { game: GameView; onClose: () => void }) {
+function GameSurface({ game, title, onClose }: { game: GameView; title: string; onClose: () => void }) {
   const lastPointer = useRef(0);
+  const positioned = useRef(false);
   const exit = useRef<HTMLButtonElement | null>(null);
   const held = useRef(new Set<string>());
   const image = useRef<HTMLImageElement | null>(null);
   const [frame, setFrame] = useState('');
   const [error, setError] = useState('');
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const update = () => setFull(document.fullscreenElement?.classList.contains('game-surface') === true);
+    document.addEventListener('fullscreenchange', update);
+    return () => document.removeEventListener('fullscreenchange', update);
+  }, []);
   const [showPad, setShowPad] = useState(() => typeof matchMedia === 'function' && matchMedia('(any-pointer: coarse)').matches);
 
+  const audio = useRef<HTMLAudioElement>(null);
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const [inView, setInView] = useState(true);
+  const locked = useContext(AppLocked);
+  usePageLifecycle(setVisible);
+  const suspended = !visible || locked;
+  const importAttempt = useRef(0);
+  const [importing, setImporting] = useState(false);
   useEffect(() => {
+    if (locked) setImporting(false);
+    return () => { importAttempt.current++; };
+  }, [game.gameId, locked]);
+  const hasFrame = !!frame;
+  useEffect(() => {
+    if (!hasFrame || !image.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry) setInView(entry.isIntersecting && entry.intersectionRatio > 0);
+    }, {threshold: [0, 0.001]});
+    observer.observe(image.current);
+    return () => observer.disconnect();
+  }, [hasFrame, full]);
+
+  useEffect(() => () => { if (frame) URL.revokeObjectURL(frame); }, [frame]);
+  useEffect(() => {
+    if (suspended) {
+      audio.current?.pause();
+      audio.current?.load();
+      return;
+    }
     const abort = new AbortController();
-    let url = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Offscreen but foreground: renew the existing 90 s session without rendering a JPEG.
+    // Background tabs and locked screens send neither frames nor renewals.
     const load = async () => {
       try {
-        const response = await fetch(game.frameUrl, { signal: abort.signal, credentials: 'include' });
+        const response = await fetch(game.frameUrl, {
+          method: inView ? 'GET' : 'HEAD', signal: abort.signal, credentials: 'include',
+        });
         if (!response.ok) throw Error(t('游戏会话已结束，请重新开始。'));
-        const next = URL.createObjectURL(await response.blob());
-        if (abort.signal.aborted) {
-          URL.revokeObjectURL(next);
-          return;
+        if (inView) {
+          const blob = await response.blob();
+          if (abort.signal.aborted) return;
+          setFrame(URL.createObjectURL(blob));
         }
-        if (url) URL.revokeObjectURL(url);
-        url = next;
-        setFrame(next);
-        timer = setTimeout(load, 100);
+        if (!abort.signal.aborted) timer = setTimeout(load, inView ? 100 : 45000);
       } catch (err) {
         if (!abort.signal.aborted) setError(errorText(err));
       }
     };
-    void load();
-    const close = () => void request(game.closeUrl, { method: 'POST', body: '{}', keepalive: true }).catch(() => {});
-    window.addEventListener('pagehide', close);
+    if (inView) void load();
+    else timer = setTimeout(load, 45000);
     return () => {
       abort.abort();
       if (timer) clearTimeout(timer);
-      if (url) URL.revokeObjectURL(url);
+    };
+  }, [game.frameUrl, inView, suspended]);
+
+  useEffect(() => {
+    const close = () => void request(game.closeUrl, { method: 'POST', body: '{}', keepalive: true }).catch(() => {});
+    window.addEventListener('pagehide', close);
+    return () => {
       window.removeEventListener('pagehide', close);
       close();
     };
   }, [game]);
 
   const input = (body: Row) =>
-    void request(game.inputUrl, { method: 'POST', body: JSON.stringify({ ...body, requestKey: crypto.randomUUID() }) }).catch((err) =>
+    void request(game.inputUrl, { method: 'POST', body: JSON.stringify({ ...body, requestKey: uuid() }) }).catch((err) =>
       setError(errorText(err)),
     );
 
@@ -941,6 +1021,23 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
     held.current.clear();
   };
 
+  useEffect(() => {
+    const suspend = () => release();
+    window.addEventListener('blur', suspend);
+    window.addEventListener('hp:app-locked', suspend);
+    document.addEventListener('visibilitychange', suspend);
+    return () => {
+      window.removeEventListener('blur', suspend);
+      window.removeEventListener('hp:app-locked', suspend);
+      document.removeEventListener('visibilitychange', suspend);
+      suspend();
+    };
+  }, [game]);
+
+  useEffect(() => {
+    if (suspended || !inView) release();
+  }, [suspended, inView, game]);
+
   const key = (event: React.KeyboardEvent) => {
     event.preventDefault();
     if (event.key === 'Escape' && event.shiftKey) {
@@ -954,47 +1051,108 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
     input({ action: event.type === 'keydown' ? 'keyDown' : 'keyUp', key: k });
   };
 
-  const tapVirtualKey = (k: string, down: boolean) => {
-    if (down) held.current.add(k);
-    else held.current.delete(k);
-    input({ action: down ? 'keyDown' : 'keyUp', key: k });
-  };
+  const virtualKey = (key: string) => ({
+    onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      held.current.add(key);
+      input({ action: 'keyDown', key });
+    },
+    onLostPointerCapture: () => {
+      if (held.current.delete(key)) input({ action: 'keyUp', key });
+    },
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (event.detail === 0) {
+        input({ action: 'keyDown', key });
+        input({ action: 'keyUp', key });
+      }
+    },
+  });
 
+  const downloadCopy = (data: Awaited<ReturnType<typeof api.gameSavesExport>>) => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `game-save-${game.gameId.slice(0, 8)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(t('游戏存档已导出'), 'success');
+  };
   const exportSaves = async () => {
     try {
-      const data = await api.gameSavesExport(game.gameId);
-      const blob = new Blob([JSON.stringify(data.saves, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `game-save-${game.gameId.slice(0, 8)}.json`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(t('游戏存档已导出'), 'success');
+      downloadCopy(await api.gameSavesExport(game.gameId));
     } catch (err) {
       setError(errorText(err));
     }
   };
-
   const importSaves = async (file: File) => {
+    if (importing || locked) return;
+    const attempt = ++importAttempt.current;
+    setImporting(true);
+    setError('');
     try {
-      const parsed = JSON.parse(await file.text()) as Record<string, string>;
-      const res = await api.gameSavesImport(game.gameId, parsed);
-      showToast(`${t('已导入存档条目：')}${res.imported}`, 'success');
+      const invalid = new Error(t('存档格式或所属游戏不匹配'));
+      if (file.size > 16 * 1024 * 1024) throw invalid;
+      const text = await file.text();
+      let data: Row;
+      try { data = JSON.parse(text); } catch { throw invalid; }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw invalid;
+      const entries = data.localStorage;
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
+          Object.keys(entries).length > 2000 || new Blob([JSON.stringify(entries)]).size > 8 * 1024 * 1024 ||
+          Object.entries(entries).some(([key, value]) => key.length > 512 || typeof value !== 'string')) throw invalid;
+      const current = await api.gameSavesExport(game.gameId);
+      if (attempt !== importAttempt.current) return;
+      const versioned = data.format === 'hentai-park-game-save' && data.version === 1;
+      const merge = versioned && data.game === undefined && data.origin === undefined &&
+        data.workId === current.workId && data.storageId === current.storageId;
+      if (data.source !== current.source || (data.format !== undefined && !versioned) ||
+          (data.workId !== undefined && data.workId !== current.workId) ||
+          (data.storageId !== undefined && data.storageId !== current.storageId) ||
+          (!merge && (data.game !== current.game || data.origin !== current.origin))) throw invalid;
+      const count = Object.keys(entries).length;
+      const previous = Object.keys(current.localStorage);
+      const ok = await confirmAction({
+        title: merge ? t('合并游戏存档？') : t('替换游戏存档？'),
+        description: <>
+          <strong>{title}</strong><br />
+          {t('本地存储现有 {before} 项，文件中有 {count} 项。', {before: previous.length, count})}<br />
+          {merge ? t('保留其他项，覆盖同名项并重新加载游戏。') : t('将替换全部本地存档并重新加载游戏。')}<br />
+          <button className="chip" type="button" onClick={() => downloadCopy(current)}>{t('导出存档')}</button>
+        </>,
+        confirmLabel: t('导入存档'), danger: true,
+      });
+      if (!ok || attempt !== importAttempt.current) return;
+      // A running game may have saved again while the confirmation was visible.
+      const latest = await api.gameSavesExport(game.gameId);
+      if (attempt !== importAttempt.current) return;
+      if (latest.origin !== current.origin || latest.game !== current.game || latest.source !== current.source ||
+          latest.workId !== current.workId || Object.keys(latest.localStorage).length !== previous.length ||
+          previous.some(key => current.localStorage[key] !== latest.localStorage[key]))
+        throw new Error(t('内容已发生变化，请刷新后重试。'));
+      const res = await api.gameSavesImport(game.gameId, data);
+      if (attempt === importAttempt.current) showToast(`${t('已导入存档条目：')}${res.keys}`, 'success');
     } catch (err) {
-      setError(errorText(err));
+      if (attempt === importAttempt.current) setError(errorText(err));
+    } finally {
+      if (attempt === importAttempt.current) setImporting(false);
     }
   };
-
   return (
     <section className="game-surface" aria-label={t('在线游戏画面')}>
+      <div className="game-canvas">
       {frame ? (
         <img
           ref={image}
           src={frame}
           alt={t('在线游戏实时画面')}
           tabIndex={0}
-          style={{ width: '100%', maxWidth: 960, touchAction: 'none', borderRadius: 12 }}
+          style={{ touchAction: 'none', borderRadius: 12 }}
+          onLoad={event => {
+            if (positioned.current) return;
+            positioned.current = true;
+            if (showPad) event.currentTarget.scrollIntoView({ block: 'start' });
+          }}
           onContextMenu={(e) => e.preventDefault()}
           onPointerDown={(e) => {
             e.currentTarget.focus();
@@ -1002,6 +1160,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
             input({ action: 'pointerDown', ...pointer(e) });
           }}
           onPointerUp={(e) => input({ action: 'pointerUp', ...pointer(e) })}
+          onPointerCancel={(e) => input({ action: 'pointerUp', ...pointer(e) })}
           onPointerMove={(e) => {
             if (performance.now() - lastPointer.current < 33) return;
             lastPointer.current = performance.now();
@@ -1021,32 +1180,28 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowUp', true)}
-              onPointerUp={() => tapVirtualKey('ArrowUp', false)}
+              {...virtualKey('ArrowUp')}
             >
               ↑
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowLeft', true)}
-              onPointerUp={() => tapVirtualKey('ArrowLeft', false)}
+              {...virtualKey('ArrowLeft')}
             >
               ←
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowRight', true)}
-              onPointerUp={() => tapVirtualKey('ArrowRight', false)}
+              {...virtualKey('ArrowRight')}
             >
               →
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowDown', true)}
-              onPointerUp={() => tapVirtualKey('ArrowDown', false)}
+              {...virtualKey('ArrowDown')}
             >
               ↓
             </button>
@@ -1067,8 +1222,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
                 key={k}
                 type="button"
                 className="chip"
-                onPointerDown={() => tapVirtualKey(k, true)}
-                onPointerUp={() => tapVirtualKey(k, false)}
+                {...virtualKey(k)}
               >
                 {label}
               </button>
@@ -1077,30 +1231,50 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
         </div>
       ) : null}
 
+      </div>
       <div className="action-row" style={{ marginTop: 12 }}>
-        <button type="button" className="chip" aria-pressed={showPad} onClick={() => setShowPad((v) => !v)}>
+        {document.fullscreenEnabled && <button type="button" className="chip" onClick={async event=>{
+          const surface=event.currentTarget.closest('.game-surface');
+          if(!surface)return;
+          release();
+          try {
+            if(document.fullscreenElement===surface)await document.exitFullscreen();
+            else await surface.requestFullscreen();
+          }catch{setError(t('全屏不可用'));}
+        }}>{t(full ? '退出全屏' : '全屏')}</button>}
+        <button type="button" className="chip" aria-pressed={showPad} onClick={() => {
+          release();
+          setShowPad((value) => !value);
+          if (!showPad) requestAnimationFrame(() => image.current?.scrollIntoView({ block: 'start' }));
+        }}>
           {t('虚拟手柄')}
         </button>
-        <button type="button" className="chip" onClick={() => void exportSaves()}>
-          {t('导出存档')}
-        </button>
-        <FilePicker
-          label={t('导入存档')}
-          accept="application/json,.json"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void importSaves(f);
-            e.target.value = '';
-          }}
-        />
         <button ref={exit} className="chip danger-action" onClick={onClose}>
           {t('关闭游戏并保存本地状态')}
         </button>
+        <details className="game-saves">
+          <summary>{t('游戏存档')}</summary>
+          <div className="action-row">
+            <button type="button" className="chip" onClick={() => void exportSaves()}>
+              {t('导出存档')}
+            </button>
+            <FilePicker
+              label={t('导入存档')}
+            disabled={importing || locked}
+              accept="application/json,.json"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void importSaves(f);
+                e.target.value = '';
+              }}
+            />
+          </div>
+        </details>
       </div>
 
       <details className="detail-secondary">
         <summary>{t('游戏音频')}</summary>
-        <audio controls preload="none" src={game.audioUrl} aria-label={t('游戏音频')} />
+        <audio ref={audio} controls preload="none" src={suspended ? undefined : game.audioUrl} aria-label={t('游戏音频')} />
       </details>
       {error ? (
         <p role="alert" className="action-row">
@@ -1328,9 +1502,7 @@ export function TavernLibraryPage() {
   };
 
   if(creating) return <>
-    <header className="page-header"><h1>{creating.kind==='character'?t('角色卡'):t('世界书')}</h1>
-    <button className="chip" onClick={()=>setCreating(undefined)}>{t('返回资源列表')}</button></header>
-    <TavernAssetEditor asset={creating} onSaved={value=>{setCreating(undefined);setSelected(value);result.retry();}}/>
+    <TavernAssetEditor asset={creating} onExit={() => setCreating(undefined)} onSaved={value=>{setCreating(undefined);setSelected(value);result.retry();}}/>
   </>;
   return (
     <>
@@ -1346,7 +1518,7 @@ export function TavernLibraryPage() {
             </button>
           ) : null}
           {!selected && !creating && <><button className="chip" onClick={()=>create('character')}>{t('新建')} · {t('角色卡')}</button><button className="chip" onClick={()=>create('lorebook')}>{t('新建')} · {t('世界书')}</button></>}
-          <FilePicker
+          {!selected && <FilePicker
             label={t('导入JSON或PNG')}
             accept="application/json,image/png,.json,.png"
             onChange={(e) => {
@@ -1354,7 +1526,7 @@ export function TavernLibraryPage() {
               if (file) void importFile(file);
               e.target.value = '';
             }}
-          />
+          />}
         </div>
       </header>
       {result.loading ? <p role="status">{t('正在读取资源库')}</p> : null}

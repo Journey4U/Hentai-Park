@@ -1,24 +1,31 @@
+import { VoiceTimeline,consumeJump } from '../voice-timeline.js';
+import { ownMediaControls } from '../media-session.js';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { StatusMessage } from '@hentai-park/design-system';
 import { chapterIdentityKey } from '@hentai-park/domain-model';
 import { ApiError, api, directImageUrl, mediaUrl, type MediaTokenRequest, type ReaderPayload } from '../api.js';
 import { navigateClick } from '../app/app-context.js';
 import { MediaChoices, ReaderNavigation } from '../content-controls.js';
+import { LocalImage, OfflineMedia, OfflineReader } from '../data-controls.js';
 import { CoverImage } from '../cover-image.js';
 import { t } from '../i18n.js';
 import { ImageReaderLayout } from '../image-reader-layout.js';
 import { cropComicMargins, restoreImage } from '../image-transform.js';
-import { SelectedTextTranslation, TranslateText } from '../language-tools.js';
+import { DiscoveryTitle } from '../discovery-translation.js';
+import { SelectedTextTranslation, TranslateText, TranslatedTag } from '../language-tools.js';
+import { TimedMessages } from '../timed-messages.js';
 import { LiveChat } from '../live-chat.js';
 import { loadHls, playerModuleError } from '../load-hls.js';
 import { useMediaGrant } from '../media-grant.js';
 import { MediaSurface } from '../media-surface.js';
-import { useMediaLifecycle, useSharedState, type ProgressState } from '../native.js';
+import { onScrollIntent, useMediaLifecycle, useSharedState, type ProgressState } from '../native.js';
 import { NovelReader } from '../novel-reader.js';
 import { StateView, errorMessage, useAsync } from '../page-ui.js';
 import { usePreferences } from '../preferences.js';
 import { ReadingChrome } from '../reading-chrome.js';
 import { RecordingControls } from '../recording-controls.js';
+import { FavoriteButton } from '../shared/favorite-button.js';
+import { MediaDownloadButton } from '../shared/media-download-button.js';
 import { MediaLightboxModal, type LightboxMediaItem } from '../shared/media-lightbox.js';
 import { ControlledWebPlayer } from '../web-player.js';
 
@@ -54,14 +61,19 @@ export function AuthorizedImage({
   const [attempt, setAttempt] = useState(0);
   const [fallbackToken, setFallbackToken] = useState<string>();
   const [canvasReady, setCanvasReady] = useState(false);
+  const [measured, setMeasured] = useState<{ resourceKey: string; cropMargins: boolean; width: number; height: number }>();
   const [error, setError] = useState<string>();
   const scrollAtRetry = useRef<number | undefined>(undefined);
   const direct = directImageUrl(authorization);
   const needsCanvas = Boolean(transform || cropMargins);
+  // Keep the rendered geometry when the image is unloaded, not the decoded pixels.
+  const size = measured?.resourceKey === authorization.resourceKey && measured.cropMargins === cropMargins
+    ? measured
+    : width && height && width > 0 && height > 0 ? { width, height } : undefined;
 
   useEffect(() => {
     const node = root.current;
-    if (!node || !active) {
+    if (controlled || !node || !active) {
       setNear(false);
       return;
     }
@@ -94,7 +106,7 @@ export function AuthorizedImage({
       window.removeEventListener('resize', check);
       document.removeEventListener('visibilitychange', update);
     };
-  }, [active]);
+  }, [active, controlled]);
 
   useEffect(() => {
     setError(undefined);
@@ -117,16 +129,24 @@ export function AuthorizedImage({
   }, [authorization, direct, retryGeneration, attempt, near, controlled, active]);
 
   const shouldRender = (near || controlled) && active;
-  const resolvedSrc = !shouldRender
-    ? undefined
-    : direct
-      ? direct + (attempt > 0 || retryGeneration > 0 ? `?retry=${retryGeneration}_${attempt}` : '')
-      : fallbackToken
-        ? mediaUrl(fallbackToken)
-        : undefined;
+  let resolvedSrc: string | undefined;
+  if (shouldRender) {
+    if (direct) {
+      if (attempt > 0 || retryGeneration > 0) {
+        const url = new URL(direct, window.location.href);
+        url.searchParams.set('retry', `${retryGeneration}_${attempt}`);
+        resolvedSrc = url.href;
+      } else {
+        resolvedSrc = direct;
+      }
+    } else if (fallbackToken) {
+      resolvedSrc = mediaUrl(fallbackToken);
+    }
+  }
 
   const renderImage = useCallback((image: HTMLImageElement) => {
     try {
+      let useCanvas = false;
       if (transform && canvas.current) {
         restoreImage(canvas.current, image, transform);
         if (cropMargins) {
@@ -137,12 +157,17 @@ export function AuthorizedImage({
             canvas.current.getContext('2d')?.drawImage(tmp, 0, 0);
           }
         }
-        setCanvasReady(true);
+        useCanvas = true;
       } else if (cropMargins && canvas.current) {
-        setCanvasReady(cropComicMargins(canvas.current, image));
-      } else setCanvasReady(false);
+        useCanvas = cropComicMargins(canvas.current, image);
+      }
+      setCanvasReady(useCanvas);
+      const rendered = useCanvas ? canvas.current : null;
+      const width = rendered?.width ?? image.naturalWidth;
+      const height = rendered?.height ?? image.naturalHeight;
+      if (width && height) setMeasured({ resourceKey: authorization.resourceKey, cropMargins, width, height });
     } catch (reason) { setError(errorMessage(reason)); }
-  }, [transform, cropMargins]);
+  }, [transform, cropMargins, authorization.resourceKey]);
   useEffect(() => {
     const image = imageRef.current;
     if (resolvedSrc && image?.complete && image.naturalWidth && image.currentSrc === image.src) renderImage(image);
@@ -153,7 +178,7 @@ export function AuthorizedImage({
     <div
       ref={root}
       className={'authorized-image ' + className}
-      style={width && height && width > 0 && height > 0 && !canvasReady ? { aspectRatio: width + ' / ' + height } : undefined}
+      style={size ? { aspectRatio: size.width + ' / ' + size.height, '--image-width': size.width + 'px' } as React.CSSProperties : undefined}
     >
       {error ? (
         <div className="image-error" role="status">
@@ -191,7 +216,7 @@ export function AuthorizedImage({
           />
         </>
       ) : (
-        <div className="image-placeholder" aria-hidden="true">
+        <div className={size ? 'image-placeholder sized' : 'image-placeholder'} aria-hidden="true">
           {t('图片待加载')}
         </div>
       )}
@@ -344,8 +369,12 @@ function ArticleContent({
   onPageChange,
   navigate,
   showBlocked,
+  onFailure,
+  visible,
 }: {
   showBlocked?: boolean;
+  onFailure: () => void;
+  visible: boolean;
   reader: ReaderPayload;
   initialPage: number;
   onPageChange: (page: number) => void;
@@ -353,30 +382,34 @@ function ArticleContent({
 }) {
   const [active, setActive] = useState<string>();
   const [lightboxIndex, setLightboxIndex] = useState<number>();
-  const restoring = useRef(false);
   const elements = useRef<Array<HTMLDivElement | null>>([]);
   const save = useRef(onPageChange);
   save.current = onPageChange;
 
   useEffect(() => {
     const target = elements.current[initialPage];
-    restoring.current = initialPage > 0;
+    let restoring = initialPage > 0 && !!target;
+    let stopListening: (() => void) | undefined;
+    let timeout: number | undefined;
     const stop = () => {
-      restoring.current = false;
+      restoring = false;
+      stopListening?.();
+      window.clearTimeout(timeout);
       resize.disconnect();
     };
     const restore = () => {
-      if (restoring.current) target?.scrollIntoView({ block: 'start' });
+      if (restoring) target?.scrollIntoView({ block: 'start' });
     };
     const resize = new ResizeObserver(restore);
-    if (restoring.current) {
+    if (restoring) {
+      stopListening = onScrollIntent(stop);
+      timeout = window.setTimeout(stop, 4000);
       for (const element of elements.current.slice(0, initialPage + 1)) if (element) resize.observe(element);
       restore();
     }
-    for (const name of ['wheel', 'pointerdown', 'keydown']) window.addEventListener(name, stop, { once: true });
     const observer = new IntersectionObserver(
       (entries) => {
-        if (restoring.current) return;
+        if (restoring) return;
         for (const entry of entries) {
           if (entry.isIntersecting) save.current(Number((entry.target as HTMLElement).dataset.block));
         }
@@ -386,8 +419,7 @@ function ArticleContent({
     for (const element of elements.current) if (element) observer.observe(element);
     return () => {
       observer.disconnect();
-      resize.disconnect();
-      for (const name of ['wheel', 'pointerdown', 'keydown']) window.removeEventListener(name, stop);
+      stop();
     };
   }, [reader]);
 
@@ -397,17 +429,20 @@ function ArticleContent({
     return () => window.removeEventListener('pagehide', stop);
   }, []);
 
-  const imageBlocks: LightboxMediaItem[] = (reader.blocks ?? []).flatMap<LightboxMediaItem>(
+  const blocks = reader.offlineContent?.blocks ?? reader.blocks ?? [];
+  const imageBlocks = blocks.flatMap<LightboxMediaItem>(
     (block, idx) =>
       block.type === 'image'
-        ? [{ id: String(idx), type: 'image', authorization: block.mediaAuthorization }]
+        ? ['url' in block
+            ? { id: String(idx), type: 'image', url: block.url }
+            : { id: String(idx), type: 'image', authorization: block.mediaAuthorization }]
         : [],
   );
 
   return (
     <article className="article-reader" aria-label={t('文章正文')}>
-      <h1>{reader.workTitle}</h1>
-      {reader.blocks?.map((block, index) => (
+      <h1>{visible && reader.workTitle ? <DiscoveryTitle source={reader.source} text={reader.workTitle} /> : reader.workTitle}</h1>
+      {blocks.map((block, index) => (
         <div
           key={index}
           data-block={index}
@@ -417,7 +452,7 @@ function ArticleContent({
           }}
         >
           {block.type === 'text' ? (
-            <p className="article-text">{block.text}</p>
+            <p className="article-text">{visible && block.text ? <DiscoveryTitle source={reader.source} text={block.text} /> : block.text}</p>
           ) : block.type === 'image' ? (
             <button
               className="article-media-open"
@@ -427,8 +462,14 @@ function ArticleContent({
                 if (pos >= 0) setLightboxIndex(pos);
               }}
             >
-              <AuthorizedImage authorization={block.mediaAuthorization} alt={t('正文图片 ') + (index + 1)} />
+              {'url' in block ? (
+                <LocalImage page={{ index, url: block.url }} onFailure={onFailure} />
+              ) : <AuthorizedImage authorization={block.mediaAuthorization} alt={t('正文图片 ') + (index + 1)} />}
             </button>
+          ) : 'url' in block ? (
+            <section className="article-video" aria-label={t('帖内视频 ') + (index + 1)}>
+              <OfflineMedia url={block.url} audio={false} active={visible} onFailure={onFailure} />
+            </section>
           ) : (
             <section className="article-video" aria-label={t('帖内视频 ') + (index + 1)}>
               {active === block.id ? (
@@ -468,7 +509,7 @@ function ArticleContent({
           const href = '/source/' + encodeURIComponent(reader.source) + '?link=' + encodeURIComponent(tag.url);
           return (
             <a className="chip" key={tag.url} href={href} onClick={(event) => navigateClick(event, navigate, href)}>
-              {tag.name}
+              {visible ? <TranslatedTag source={reader.source} label={tag.name} /> : tag.name}
             </a>
           );
         })}
@@ -491,6 +532,9 @@ export function ReaderContent({
   mediaKind,
   formatHint,
   playbackOptions,
+  episodes,
+  navigate,
+  embedded = false,
   token,
   mediaError,
   initialPage,
@@ -505,6 +549,9 @@ export function ReaderContent({
   mediaKind: string;
   formatHint?: string;
   playbackOptions?: ReactNode;
+  episodes?: ReactNode;
+  navigate?:(to:string)=>void;
+  embedded?: boolean;
   token?: string;
   mediaError?: string;
   initialPage: number;
@@ -519,11 +566,13 @@ export function ReaderContent({
   const pages = reader.pages ?? [];
   const [rate, setRate] = useState(1);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
+  const [timed,setTimed] = useState(false);
 
   useEffect(() => {
-    setRate(Number(prefs.settings.playbackRate));
-    if (mediaRef.current) mediaRef.current.playbackRate = Number(prefs.settings.playbackRate);
-  }, [prefs.settings.playbackRate]);
+    const preferred = reader.category === 'live' ? 1 : Number(prefs.settings.playbackRate);
+    setRate(preferred);
+    if (mediaRef.current) { mediaRef.current.defaultPlaybackRate = preferred; mediaRef.current.playbackRate = preferred; }
+  }, [prefs.settings.playbackRate, reader.category]);
 
   useEffect(() => {
     const hidden = () => {
@@ -598,7 +647,10 @@ export function ReaderContent({
         .map((item) => ('text' in item ? String((item as VTTCue).text) : ''))
         .join('\n');
       setCueText(activeText);
-      const activeIdx = all.findIndex((c) => media.currentTime >= c.startTime && media.currentTime <= c.endTime);
+      // An overlapping previous line may still be visible when the next one starts.
+      let activeIdx = all.length - 1;
+      while (activeIdx >= 0 && !(media.currentTime >= all[activeIdx]!.startTime &&
+        media.currentTime < all[activeIdx]!.endTime)) --activeIdx;
       setActiveCueIdx(activeIdx);
     };
     const configure = () => {
@@ -611,11 +663,13 @@ export function ReaderContent({
       });
       syncCues();
     };
+    media.addEventListener('load', syncCues, true);
     media.textTracks.addEventListener('addtrack', configure);
     media.addEventListener('loadedmetadata', configure);
     media.addEventListener('loadeddata', configure);
     configure();
     return () => {
+      media.removeEventListener('load', syncCues, true);
       media.textTracks.removeEventListener('addtrack', configure);
       media.removeEventListener('loadedmetadata', configure);
       media.removeEventListener('loadeddata', configure);
@@ -638,7 +692,7 @@ export function ReaderContent({
   const attachMedia = useCallback(
     (element: HTMLMediaElement | null) => {
       mediaRef.current = element;
-      if (element) element.playbackRate = currentRate.current;
+      if (element) { element.defaultPlaybackRate = currentRate.current; element.playbackRate = currentRate.current; }
       setMedia(element);
     },
     [setMedia],
@@ -646,28 +700,27 @@ export function ReaderContent({
   const mediaFailure = useRef(setMediaError);
   mediaFailure.current = setMediaError;
 
-  /* MediaSession lock-screen controls & metadata */
   useEffect(() => {
-    if (!playback || !('mediaSession' in navigator)) return;
-    try {
-      const coverUrl = audioWork.data?.coverAuthorization ? directImageUrl(audioWork.data.coverAuthorization) : undefined;
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: reader.title || reader.workTitle || 'HentaiPark',
-        artist: reader.workTitle || reader.source || '',
-        artwork: coverUrl ? [{ src: coverUrl }] : [],
+    const media = mediaRef.current;
+    if (!playback || !media) return;
+    let release: (() => void) | undefined;
+    const attach = () => {
+      release = ownMediaControls({
+        play: () => void media.play().catch(() => {}),
+        pause: () => media.pause(),
+        ...(reader.category !== 'live' && {
+          seekbackward: () => { media.currentTime = Math.max(0, media.currentTime - 10); },
+          seekforward: () => { media.currentTime += 10; },
+        }),
       });
-      navigator.mediaSession.setActionHandler('play', () => void mediaRef.current?.play().catch(() => {}));
-      navigator.mediaSession.setActionHandler('pause', () => mediaRef.current?.pause());
-      navigator.mediaSession.setActionHandler('seekbackward', () => {
-        if (mediaRef.current) mediaRef.current.currentTime = Math.max(0, mediaRef.current.currentTime - 10);
-      });
-      navigator.mediaSession.setActionHandler('seekforward', () => {
-        if (mediaRef.current) mediaRef.current.currentTime = mediaRef.current.currentTime + 10;
-      });
-    } catch {
-      /* Optional MediaSession */
-    }
-  }, [playback, reader.title, reader.workTitle, reader.source, audioWork.data?.coverAuthorization]);
+    };
+    if (!media.paused) attach();
+    media.addEventListener('play',attach);
+    return () => {
+      media.removeEventListener('play',attach);
+      release?.();
+    };
+  }, [playback, token, mediaKind, reader.category]);
 
   /* Direct format-hinted attachment: eliminates blocking HEAD probe when `format` is already known! */
   useEffect(() => {
@@ -728,6 +781,7 @@ export function ReaderContent({
         {prefs.error ? <p role="status">{prefs.error}</p> : null}
         {controlNotice}
         <MediaSurface
+          live={reader.category === 'live'}
           audio={audio}
           title={reader.workTitle || reader.title}
           subtitle={reader.title}
@@ -739,7 +793,9 @@ export function ReaderContent({
           settings={
             <>
               <div className="reader-controls">
-                <label>
+                {!audio && reader.category !== 'live' && reader.danmakuAvailable && token &&
+                  <button className="chip" aria-pressed={timed} onClick={() => setTimed(!timed)}>{t('弹幕')}</button>}
+                {reader.category !== 'live' && <label>
                   {t('播放速度')}
                   <select
                     aria-label={t('播放速度')}
@@ -757,7 +813,7 @@ export function ReaderContent({
                       </option>
                     ))}
                   </select>
-                </label>
+                </label>}
                 {!audio &&
                 token &&
                 !mediaError &&
@@ -774,6 +830,7 @@ export function ReaderContent({
                   </button>
                 ) : null}
               </div>
+              {episodes}
               {playbackOptions}
             </>
           }
@@ -791,9 +848,12 @@ export function ReaderContent({
                 {subtitleTracks}
               </audio>
             ) : (
+              <>
               <video ref={attachMedia} controls preload="metadata" playsInline aria-label={t('作品视频播放器')} onError={onMediaError}>
                 {subtitleTracks}
               </video>
+              {timed && reader.danmakuAvailable && <TimedMessages reader={reader} media={mediaRef} />}
+              </>
             )
           ) : (
             <StatusMessage title={t('正在加载播放内容')}>{t('正在准备播放，请稍候。')}</StatusMessage>
@@ -801,9 +861,25 @@ export function ReaderContent({
         </MediaSurface>
 
         <div className="media-caption" hidden={audio}>
-          <h1>{reader.workTitle || (audio ? t('音声播放器') : t('视频播放器'))}</h1>
-          <p>{reader.title}</p>
+          <h1>{reader.workTitle ? <DiscoveryTitle source={reader.source} text={reader.workTitle} /> : (audio ? t('音声播放器') : t('视频播放器'))}</h1>
+          {reader.title && reader.title.trim() !== reader.workTitle?.trim() ? <p>{reader.title}</p> : null}
         </div>
+        {!embedded && navigate && !reader.webPlayer && reader.category !== 'live' ? (
+          <div className="action-row">
+            <FavoriteButton
+              work={{ source: reader.source, workId: reader.workId, title: reader.workTitle || reader.title || reader.workId }}
+              navigate={navigate}
+              className="chip"
+            />
+            <MediaDownloadButton
+              source={reader.source}
+              workId={reader.workId}
+              chapterId={reader.chapterId}
+              mediaKind={audio ? 'voice' : 'video'}
+              navigate={navigate}
+            />
+          </div>
+        ) : null}
 
         {subtitleErrors.length ? (
           <StatusMessage tone="warning" title={t('部分字幕不可用')}>
@@ -820,6 +896,7 @@ export function ReaderContent({
           </StatusMessage>
         ) : null}
 
+        {audio && navigate && <VoiceTimeline reader={reader} media={mediaRef} navigate={navigate} cues={cueList} token={token}/>}
         {audio && reader.subtitles?.length ? (
           <section className="audio-subtitles" aria-label={t('音声字幕')}>
             <div className="action-row" style={{ marginBottom: 8 }}>
@@ -850,6 +927,7 @@ export function ReaderContent({
                     <button
                       key={i}
                       type="button"
+                      aria-current={i === activeCueIdx ? 'true' : undefined}
                       className={`voice-cue-row ${i === activeCueIdx ? 'active' : ''}`}
                       onClick={() => {
                         if (mediaRef.current) {
@@ -858,7 +936,7 @@ export function ReaderContent({
                         }
                       }}
                     >
-                      <small style={{ fontVariantNumeric: 'tabular-nums', opacity: 0.7 }}>
+                      <small style={{ fontVariantNumeric: 'tabular-nums' }}>
                         {Math.floor(cue.startTime / 60)}:{String(Math.floor(cue.startTime % 60)).padStart(2, '0')}
                       </small>
                       <span>{cue.text}</span>
@@ -943,11 +1021,21 @@ export function ReaderPage({
   const source = decodeURIComponent(parts[0] ?? '');
   const workId = decodeURIComponent(parts[1] ?? '');
   const chapterId = decodeURIComponent(parts[2] ?? '');
+  const [adjacent, setAdjacent] = useState<{previous?:string;next?:string}>({});
   const [attempt, setAttempt] = useState(0);
   const [showBlocked, setShowBlocked] = useState(false);
+  const progressKey = chapterIdentityKey({ source, workId, chapterId });
+  const [failedLocal, setFailedLocal] = useState<string>();
+  const [noticeDismissed, setNoticeDismissed] = useState(false);
+  const onlineOnly = failedLocal === progressKey;
+  const fallback = useCallback(() => setFailedLocal(progressKey), [progressKey]);
+  useEffect(() => {
+    setNoticeDismissed(false);
+    setFailedLocal(undefined);
+  }, [progressKey]);
   const state = useAsync(
-    (signal) => api.reader(source, workId, chapterId, signal, showBlocked),
-    [source, workId, chapterId, attempt, showBlocked],
+    (signal) => api.reader(source, workId, chapterId, signal, showBlocked, !onlineOnly),
+    [source, workId, chapterId, attempt, showBlocked, onlineOnly],
     (value) => {
       if (value.webPlayer) void api.webPlayerControl(value.webPlayer.controlUrl, { action: 'close' }, true).catch(() => undefined);
     },
@@ -968,8 +1056,7 @@ export function ReaderPage({
   const [selectedMedia, setSelectedMedia] = useState<{ auth: MediaTokenRequest; format?: string }>();
 
   const shared = useSharedState();
-  const progressKey = chapterIdentityKey({ source, workId, chapterId });
-  const pageCount = state.data?.blocks?.length ?? state.data?.pages?.length ?? 0;
+  const pageCount = state.data?.offlineContent?.blocks?.length ?? state.data?.blocks?.length ?? state.data?.pages?.length ?? 0;
   const previewIndex = Number.isSafeInteger(requestedPage) && requestedPage > 0 && pageCount
     ? Math.min(requestedPage, pageCount) - 1
     : undefined;
@@ -990,6 +1077,7 @@ export function ReaderPage({
     setSelectedMedia(undefined);
   }, [source, workId, chapterId]);
 
+  const authorEpoch = new URLSearchParams(window.location.search).get('authorEpoch');
   const persist = useCallback(
     (progress: ProgressState) => {
       if (progress.page === undefined) resumePosition.current = progress.position;
@@ -997,12 +1085,12 @@ export function ReaderPage({
       const identity = { source, workId, chapterId };
       const data =
         progress.page !== undefined
-          ? { page: progress.page, pageCount: state.data?.blocks?.length ?? state.data?.pages?.length }
+          ? { page: progress.page, pageCount: state.data?.offlineContent?.blocks?.length ?? state.data?.blocks?.length ?? state.data?.pages?.length }
           : { position: progress.position, duration: progress.duration };
       queue.current = queue.current.catch(() => undefined).then(async () => {
         try {
           const saved = await api.saveHistory(identity.source, identity.workId, identity.chapterId, {
-            ...data,
+            ...data, ...(authorEpoch===null?{}:{authorEpoch}),
             version: progressVersions.current.get(progressKey),
           });
           if (saved.saved) progressVersions.current.set(progressKey, saved.version);
@@ -1019,7 +1107,7 @@ export function ReaderPage({
         }
       });
     },
-    [active, source, workId, chapterId, progressKey, mode, shared.incognito, state.data?.category, state.data?.blocks?.length, state.data?.pages?.length],
+    [active, source, workId, chapterId, progressKey, mode, authorEpoch, shared.incognito, state.data?.category, state.data?.offlineContent?.blocks?.length, state.data?.blocks?.length, state.data?.pages?.length],
   );
 
   const pageSave = useRef<{ page: number; save: () => void } | undefined>(undefined);
@@ -1073,8 +1161,15 @@ export function ReaderPage({
     if (!media) return;
     const position = state.data?.category === 'live' ? undefined : resumePosition.current ?? state.data?.videoPosition;
     const restore = () => {
-      if (typeof position === 'number' && Number.isFinite(position) && position > 0 && media.currentTime === 0) {
-        media.currentTime = Math.min(position, Number.isFinite(media.duration) ? media.duration : position);
+      const jump=state.data?.mediaKind==='voice'?consumeJump(source,workId,chapterId):undefined;
+      if(jump!==undefined){
+        media.currentTime=jump;
+        resumePaused.current=false;
+      } else if (typeof position === 'number' && Number.isFinite(position) && position > 0 && media.currentTime === 0) {
+        // Returning to an already finished clip must not immediately fire ended and skip it.
+        if (!embedded || position < media.duration - 0.25) {
+          media.currentTime = Math.min(position, Number.isFinite(media.duration) ? media.duration : position);
+        }
       }
       if (resumePaused.current === false) {
         void media
@@ -1086,7 +1181,7 @@ export function ReaderPage({
     if (media.readyState >= 1) restore();
     else media.addEventListener('loadedmetadata', restore, { once: true });
     return () => media.removeEventListener('loadedmetadata', restore);
-  }, [media, state.data?.videoPosition, state.data?.category, token]);
+  }, [embedded, media, state.data?.videoPosition, state.data?.category, token]);
 
   const preservePosition = useCallback(() => {
     if (media) {
@@ -1157,6 +1252,9 @@ export function ReaderPage({
 
   const workHref = '/work/' + [source, workId].map(encodeURIComponent).join('/');
   const offlineTask = reader?.offlineTaskId ?? reader?.partialOfflineTaskId;
+  const offlineHref = offlineTask
+    ? '/offline/' + encodeURIComponent(offlineTask) + (reader?.offlineTaskId ? '' : '?incomplete=1')
+    : undefined;
 
   return (
     <ReadingChrome active={!embedded && Boolean(reader && ['comic', 'novel'].includes(reader.mediaKind))}>
@@ -1166,11 +1264,30 @@ export function ReaderPage({
             {t('作品详情')}
           </a>
           <div className="action-row" style={{ margin: 0 }}>
-            {offlineTask ? (
+            {reader && (reader.mediaKind === 'article' || reader.blocks || reader.offlineContent?.blocks) ? (
+              <>
+                <FavoriteButton
+                  key={progressKey}
+                  work={{ source, workId, title: reader.workTitle || reader.title || workId }}
+                  navigate={navigate}
+                  className="chip"
+                />
+                <MediaDownloadButton
+                  source={source}
+                  workId={workId}
+                  chapterId={chapterId}
+                  mediaKind="article"
+                  navigate={navigate}
+                />
+              </>
+            ) : null}
+            {reader?.offlineContent ? (
+              <span className="chip">{t('本地离线')}</span>
+            ) : offlineHref ? (
               <a
                 className="chip"
-                href={'/offline/' + encodeURIComponent(offlineTask)}
-                onClick={(e) => navigateClick(e, navigate, '/offline/' + encodeURIComponent(offlineTask))}
+                href={offlineHref}
+                onClick={(e) => navigateClick(e, navigate, offlineHref)}
               >
                 {reader?.offlineTaskId ? t('使用离线文件打开') : t('边下边读（离线缓存）')}
               </a>
@@ -1180,6 +1297,12 @@ export function ReaderPage({
         </div>
       ) : null}
 
+      {reader && (reader.offlineFallback || onlineOnly) && !noticeDismissed ? (
+        <div role="status" className="action-row">
+          {t('本地离线文件不可用，已自动切换在线源')}
+          <button className="chip" onClick={() => setNoticeDismissed(true)}>{t('关闭')}</button>
+        </div>
+      ) : null}
       {saveError ? (
         <StatusMessage tone="danger" title={t('进度尚未保存')}>
           {saveError}
@@ -1213,29 +1336,39 @@ export function ReaderPage({
       ) : null}
 
       <StateView loading={state.loading} error={state.error} empty={false}>
-        {reader && !reader.webPlayer && !['video', 'voice'].includes(reader.mediaKind) && !embedded ? (
-          <ReaderNavigation source={source} workId={workId} chapterId={chapterId} />
+        {reader && !reader.webPlayer && !['video', 'voice', 'article'].includes(reader.mediaKind) && !(reader.blocks || reader.offlineContent?.blocks) && !embedded ? (
+          <ReaderNavigation source={source} workId={workId} chapterId={chapterId}
+            onAdjacent={reader.mediaKind==='novel' ? setAdjacent : undefined} />
         ) : null}
         <section className={'reader-canvas reader-kind-' + (reader?.mediaKind ?? 'loading')}>
           {playbackNotice ? <p role="status">{playbackNotice}</p> : null}
           {reader?.webPlayer ? (
-            <ControlledWebPlayer key={reader.webPlayer.playerId} player={reader.webPlayer} onRetry={() => setAttempt((value) => value + 1)} />
+            <ControlledWebPlayer live={reader.category === 'live'} key={reader.webPlayer.playerId} player={reader.webPlayer} onRetry={() => setAttempt((value) => value + 1)} />
           ) : reader?.mediaKind === 'novel' ? (
-            <NovelReader reader={reader} initialOffset={reader.textOffset ?? 0} onOffsetChange={persistText} />
-          ) : reader?.blocks ? (
+            <NovelReader reader={reader} initialOffset={reader.textOffset ?? 0} onOffsetChange={persistText}
+              adjacent={adjacent} navigate={navigate} />
+          ) : reader?.blocks || reader?.offlineContent?.blocks ? (
             <ArticleContent
+              visible={active}
+              onFailure={fallback}
               reader={reader}
               initialPage={initialPage}
               onPageChange={savePage}
               navigate={navigate}
               showBlocked={showBlocked}
             />
+          ) : reader?.offlineContent ? (
+            <OfflineReader key={progressKey} content={reader.offlineContent} active={active} requestedPage={requestedPage} onFailure={fallback} />
           ) : reader ? (
             <ReaderContent
+              navigate={navigate}
+              embedded={embedded}
               key={chapterIdentityKey({ source, workId, chapterId })}
               reader={reader}
               mediaKind={reader.mediaKind}
               formatHint={selectedMedia?.format ?? reader.format}
+              episodes={!embedded && reader.mediaKind === 'video' && reader.category !== 'live' && !mediaError
+                ? <ReaderNavigation source={source} workId={workId} chapterId={chapterId} video /> : undefined}
               playbackOptions={
                 reader.mediaAuthorization &&
                 ['video', 'voice'].includes(reader.mediaKind) &&
@@ -1273,14 +1406,20 @@ export function ReaderPage({
               }}
               chapterFooter={
                 !embedded && reader.mediaKind === 'comic' ? (
-                  <ReaderNavigation source={source} workId={workId} chapterId={chapterId} />
+                  <div className="chapter-footer">
+                    <ReaderNavigation source={source} workId={workId} chapterId={chapterId} />
+                  </div>
                 ) : undefined
               }
             />
           ) : null}
         </section>
-        {reader && !reader.webPlayer && ['video', 'voice'].includes(reader.mediaKind) && !embedded ? (
-          <ReaderNavigation source={source} workId={workId} chapterId={chapterId} />
+        {reader && reader.category !== 'live' && !embedded && (reader.mediaKind === 'voice' ||
+          (reader.mediaKind === 'video' && (reader.webPlayer || reader.offlineContent || mediaError || !reader.mediaAuthorization)) ||
+          (reader.offlineContent && reader.mediaKind === 'comic')) ? (
+          <div className="chapter-footer">
+            <ReaderNavigation source={source} workId={workId} chapterId={chapterId} video={reader.mediaKind === 'video'} voice={reader.mediaKind === 'voice'} />
+          </div>
         ) : null}
         {reader?.category === 'live' ? (
           <div className="live-tools">

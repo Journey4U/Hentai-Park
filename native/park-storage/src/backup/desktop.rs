@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io::Read, path::Path};
 
-pub(super) fn portable_theme(settings: &mut Object) -> Result<()> {
+pub(super) fn normalize_imported_settings(settings: &mut Object) -> Result<()> {
+    // Older archives may include a machine-local proxy, even with credentials.
+    settings.remove("proxy");
     if let Some(theme) = settings.get("themeMode").and_then(Value::as_str) {
         let n = match theme {
             "system" => 0,
@@ -39,7 +41,9 @@ fn host_only() -> bool {
 }
 pub(super) fn cookie_files(value: &Value) -> Result<Files> {
     if !value.is_array() {
-        return Ok(serde_json::from_value(value.clone())?);
+        let mut files = serde_json::from_value(value.clone())?;
+        cookies::repair_index(&mut files).map_err(|_| Error::Invalid)?;
+        return Ok(files);
     }
     let rows: Vec<DesktopCookie> = serde_json::from_value(value.clone())?;
     let mut hosts = Object::new();
@@ -157,7 +161,10 @@ fn snapshot(root: &Path, installed: &Object, credentials: bool) -> Result<Value>
             }
             records.push(super::sources::portable_metadata(meta));
         }
-        settings.insert(k.clone(), opts.into());
+        settings.insert(
+            k.clone(),
+            super::sources::scoped_options(opts, credentials).into(),
+        );
         if credentials {
             private.insert(k.clone(), object(state.get("store").cloned())?.into());
             let rows = if let Some(pending) = state.get("restoreCookies") {
@@ -179,10 +186,21 @@ fn snapshot(root: &Path, installed: &Object, credentials: bool) -> Result<Value>
     Ok(out)
 }
 pub fn automatic_desktop_if_due(
-    db: &Connection, root: &Path, dir: &Path, timestamp: &str, installed: &Object,
+    db: &Connection,
+    root: &Path,
+    dir: &Path,
+    timestamp: &str,
+    installed: &Object,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<String>> {
-    archive::automatic_with_snapshot(db, root, dir, timestamp, || snapshot(root, installed, false).map(Some), cancelled)
+    archive::automatic_with_snapshot(
+        db,
+        root,
+        dir,
+        timestamp,
+        || snapshot(root, installed, false).map(Some),
+        cancelled,
+    )
 }
 
 pub fn save_desktop(
@@ -195,6 +213,7 @@ pub fn save_desktop(
     settings: bool,
     sources: bool,
     installed: &Object,
+    password: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<String> {
     archive::ready(root)?;
@@ -206,19 +225,21 @@ pub fn save_desktop(
     archive::persist(
         dir,
         timestamp,
-        |out| {
-            encode::write_sections(
-                db,
-                root,
-                out,
-                scope,
-                library,
-                settings,
-                sources,
-                archive::now_ms()? as u128,
-                &cancelled,
-                Some(&snapshot),
-            )
+        |file| {
+            super::envelope::write(file, scope, password, |out| {
+                encode::write_sections(
+                    db,
+                    root,
+                    out,
+                    scope,
+                    library,
+                    settings,
+                    sources,
+                    archive::now_ms()? as u128,
+                    &cancelled,
+                    Some(&snapshot),
+                )
+            })
         },
         &cancelled,
     )
@@ -236,7 +257,7 @@ pub(super) fn plan_desktop(root: &Path, mut doc: Value, installed: &Object) -> R
     let mut plan = Import::portable(root, doc, |_, _| Err(Error::Invalid))?;
     if let Some(v) = settings.filter(|v| !v.is_null()) {
         let mut incoming = object(Some(v))?;
-        portable_theme(&mut incoming)?;
+        normalize_imported_settings(&mut incoming)?;
         if !incoming
             .iter()
             .all(|(k, v)| park_domain::settings::valid(k, v))
@@ -287,7 +308,10 @@ pub(super) fn plan_desktop(root: &Path, mut doc: Value, installed: &Object) -> R
             let mut state = object(read_json(&path)?)?;
             if let Some(v) = opts.get(k) {
                 let mut current = object(state.remove("settings"))?;
-                current.extend(object(Some(v.clone()))?);
+                current.extend(super::sources::scoped_options(
+                    object(Some(v.clone()))?,
+                    data.contains_key(k) || jars.contains_key(k),
+                ));
                 state.insert("settings".into(), current.into());
             }
             if let Some(v) = data.get(k) {
@@ -304,10 +328,11 @@ pub(super) fn plan_desktop(root: &Path, mut doc: Value, installed: &Object) -> R
             }
             if let Some(jar) = jars.get(k) {
                 let files = cookie_files(jar)?;
-                let win = desktop_cookies(&files)?;
                 if let Some(domains) = installed.get(k) {
                     let allowed: Vec<String> = serde_json::from_value(domains["domains"].clone())?;
-                    cookies::validate_domains(&files, &allowed).map_err(|_| Error::Invalid)?;
+                    let scoped =
+                        cookies::restore_scope(files, &allowed).map_err(|_| Error::Invalid)?;
+                    let win = desktop_cookies(&scoped)?;
                     plan.files.insert(format!("cookies/{k}.json"), win);
                     state.remove("restoreCookies");
                 } else {

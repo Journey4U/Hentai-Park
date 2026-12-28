@@ -12,8 +12,8 @@ HentaiPark の各サイトは独立した JavaScript プラグインです。ア
 
 ### 実行環境
 
-- プラグインはアプリ内のヘッドレス WebView で動作し、最新の JS と `DOMParser` が使えます。ネイティブ層が暗号処理、Cookie、ネイティブ HTTP を提供します。ネイティブ HTTP に CORS 制限はなく、ブラウザ通信とメディアは後述の規則に従います。
-- 各プラグインのランタイムはサイトが初めて使われたときに起動し、約 5 分使われないか、同時に 6 個を超えると解放されます。manifest は「スクリプトの SHA-256 + ランタイムのバージョン」でキャッシュされるため、アプリ起動時にプラグインは実行されません。起動直後からプラグインが動いている前提にしないでください。
+- プラグインはアプリ内の独立した JS エンジン（Android と Apple はコアに組み込まれた QuickJS、Web はサーバー側サブプロセスの QuickJS、Windows はヘッドレス WebView2）で動作し、最新の JS と `DOMParser` が使えます。ネイティブ層が暗号処理、Cookie、ネイティブ HTTP を提供します。ネイティブ HTTP に CORS 制限はなく、ブラウザ通信とメディアは後述の規則に従います。
+- ホストは必要に応じてランタイムを起動・解放します。アプリ起動時にスクリプトが実行されることや、呼び出し間でグローバル変数が保持されることを前提にしないでください。
 - 同じランタイム（[`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)）は Node でも動くので、開発中に実サイトで動作確認できます。Node ホストは開発用で、信頼できないスクリプトのサンドボックスではありません。
 
 ### 最小のプラグイン
@@ -114,6 +114,8 @@ Park.register({
 
 最初に表示する候補は最大 20 件です。残りは `reverseSearchMore(continuation)` で取得し、継続データは検索中だけメモリに保持します。ブラウザー経由のアップロードでは、同一セッションの結果を `reverseSearchResult(page)` で解析します。宣言済みドメインの HTTPS（443 番ポート）のみ使用できます。画像、応答、認証情報を保存したりログに残したりしないでください。
 
+Android と Windows は第 2 引数に `{batchSize: 20}` を渡すことがあります。元の順序で累積した `{matches, continuation}` を返し、最後のバッチまたは第 2 引数の省略時には全件の配列を返します。サービスの転送リンクには `indirect: true` を付けます。転送先は未確認です。
+
 ```js
 return { browser: {
   url: 'https://example.org/',
@@ -163,6 +165,8 @@ return { browser: {
 
 `siteUserAgent`、`siteRequestHeaders`、`siteCookieImport` はクライアントの予約キーです。プラグインがこれらのサイト設定を宣言する必要はなく、`this.config` から読み取ることもできません。
 
+Android のブラウザー要求は対応するサイトのカスタムヘッダーを適用し、別オリジンへの漏出を防ぐため自動リダイレクトを拒否します。ブラウザーが禁止するヘッダーは設定エラーになります。サイト画面では最初のナビゲーションにのみヘッダーを付け、カスタムヘッダーがある場合は別ホストへのリダイレクトをブロックします。
+
 `feeds[].options`、`searchFilters`、`settings` は同じ形式です。
 
 ```js
@@ -199,6 +203,8 @@ searchCommonFilters: { pages: { range: ['min', 'max'] } },
 
 `filterOptions(request)` は候補配列を返します。要求には `scope: 'feed' | 'search'`、`filter`、`values` を含め、一覧には `feed`、検索には任意で `keyword` を渡します。`values` は宣言した直接の親のみで、アカウント情報、設定、他の条件は含めません。親が未選択または空なら子を読み込みません。
 
+フィードは `feeds[].directory` で分類一覧を指定できます。`{option: "category", mode: "page"}` の `option` は同じフィードの `select` または `multi` 項目を参照します。`page` では一覧で選択した後に作品を読み込み、`shortcut` では通常の作品一覧に分類への入口を追加します。依存関係、候補、元の値には引き続き `options` と `filterOptions` を使います。検索、ランキング、権限は変わりません。未指定の場合と旧クライアントでは従来のフィルターを使います。
+
 検索語に依存する候補は `keywordDependent: true` を宣言します。検索語の変更でその項目と子孫をリセットし、他の条件は保持します。`values` の親の値は文字列・数値・真偽値のみで、複数選択の配列は渡せません。取得した名称は固定UI文言ではなく、コンテンツやタグの翻訳機能を利用できます。
 
 候補は最大500件の `{value, label, color?}` です。value は一意の文字列または有限数、label は空でなく制御文字を含まない256文字以内の原サイト名、color は6桁の16進数です。大きな目録は分割して連動させ、黙って切り捨てません。取得した候補名は自動翻訳しません。
@@ -219,24 +225,24 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### ネットワーク
 
 - `network.mode: 'auto'`（既定）：まずネイティブ HTTP を使います。本文のない同一オリジン HTTPS GET / HEAD が Cloudflare チャレンジ、HTTP 403・429、または回復可能な接続エラーを受けた場合は、ブラウザで 1 回再試行します。DNS、TLS、タイムアウト、レスポンスストリーム、通常の 5xx は追加の遅延を避けるためブラウザを起動しません。対象はサイトの宣言済みドメイン内に限られ、同一オリジンとリダイレクトの制限は維持されます。
-- `network.mode: 'native'`: 永続 Cookie と設定済みプロキシでネイティブ HTTP を使用します。Cloudflare を検出した場合は `CLOUDFLARE` を返し、アプリ内で再試行できます。エラーにサイト内の認証 URL がある場合は、確認操作からページを開けます。
+- `network.mode: 'native'`: 永続 Cookie でネイティブ HTTP を使用します。ネイティブアプリではアプリ内のプロキシ設定を優先し、空欄の場合は接続先ごとにシステムのプロキシと除外設定に従います。Web ではサーバーの設定を使用します。Cloudflare を検出した場合は `CLOUDFLARE` を返し、アプリ内で再試行できます。エラーにサイト内の認証 URL がある場合は、確認操作からページを開けます。
 
   文書は宣言済みドメイン内で同じスキームとポートを使って移動できます。未指定のリクエスト `origin` は対象サイト URL から決まります。応答には最終 `url` が残ります。
 
   自動フォールバックは `followRedirects: false`、`connectAddress`、原因未分類のネットワークエラーには使いません。本文のないブラウザ GET / HEAD は通常の試行は最大 3 回で、検証後の再送は別途最大 1 回です。接続障害または HTTP 408、500、502、503、504 だけを再試行します。429 とタイムアウトは再送しません。検証ページへの移動はリクエスト全体で最大 1 回です。起動、要求、文書読み取り、破棄には待機上限があります。独自 API ヘッダー付き要求は通常のページ移動で代替せず `fetch()` を実行します。再利用する HTML のエラーステータスを保持し、`responseType: 'base64'` は元のバイト列の base64 を返します。
 
+  同一オリジンの公開 HTML ページには `document: true` を指定できます。Windows の `auto` または `browser` モードでは、HTTPS 443 のテキスト GET をスクリプト無効の隔離文書で読み込めます。リダイレクトを許可し、カスタムヘッダー、本文、接続先アドレスの指定を省いてください。他のホストの動作は変わりません。許可ドメインや認証後の再読み込み権限は増えません。
+
 - `network.vpnHint: true`：中国本土で VPN やプロキシが必要かもしれないサイトに宣言します。8 秒を超える待機や失敗時に「VPN またはプロキシが必要な場合があります」と表示します。すべてのエラーを VPN のせいにしないでください。
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: サイトの年齢確認を宣言します。`selector` はダイアログ、`auto.clickSelector` はその中の一意の確認ボタン、`readySelector` は表示可能なコンテンツ、`requiredCookies` は確認後に必要な Cookie 名です。アプリの入口で成年を確認した後に限り、非表示ブラウザがクリックを模擬し、ダイアログ消失、コンテンツ表示、Cookie、画面遷移の安定を確認します。規則が不完全、不一致、または自動処理失敗の場合は再試行できます。エラーにサイト内の認証 URL があれば、ページで手動処理した後に完了を押せます。ソースのドメイン制限と Cookie 分離は維持され、操作通知から元の操作を自動再送しません。ログイン、支払い、投稿には使用できません。
-
-`auto.birthDate` には `{dateSelector}` または `{yearSelector, monthSelector, daySelector}` を宣言します。端末内の成人確認後、日付欄とボタンが一意で同一オリジンの同じ年齢確認フォームに属し、他の送信可能な入力がない場合だけ、固定日付 1999-12-31 を入力して送信します。不一致時は操作せず、実際の誕生日は読み取りません。
-
-任意の `auto.checkSelector` は年齢確認内の一意のチェックボックスを選択します。質問形式には `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}` を宣言できます。アプリで成人確認済みで、全質問と完全な回答が厳密に一致し、同一フォームで送信ボタンが一意の場合のみ自動送信します。未知・曖昧な質問を推測せず、ログインなど他のフォームに入力しません。
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android と Windows は確認画面、本文、必要な Cookie を確認します。成人であることを確認した後、隔離ページで宣言済みの同一オリジンの確認操作を実行できます。サイト上での手動操作も可能です。文書と URL が 500 ミリ秒以上安定した後、元の読み取りだけを一度再試行できます。別オリジンへの転送、セッション失効、キャンセル時は再試行しません。
 - ネットワークエラーには安全な `diagnostics` フィールド `host`、`transport`、`reason` が付き、TLS 証明書、ハンドシェイク、DNS、接続、タイムアウトを区別します。自動ログにはこれらの許可されたフィールドだけを記録します。`reason: 'TLS_HANDSHAKE_TERMINATED'` はネイティブの `HandshakeException.message` が `Connection terminated during handshake` と完全一致した場合だけで（ハンドシェイク完了前の切断であり、証明書の失敗ではありません）、本文のない HTTPS の GET / HEAD だけが 1 回再試行され、ほかは再試行しません。
 
 ### 画像
 
 - `imageNetwork: { mode: 'browser', origin, domains }`：画像ドメインとサブドメインはサイトの Cookie 権限から独立しています。`origin` はサイトまたは画像ドメインに属します。HTTPS 443 と許可ヘッダーを使い、origin がサイトの宣言ドメインに属する場合、同一オリジンの画像でブラウザーのサイトセッションを使用し、別オリジンの画像、外部画像オリジン、動画では認証情報を送らず、許可された画像ドメイン間のリダイレクトに対応します。上限 20 MiB、復号、形式検査、デコード、サイト別キャッシュを維持します。未指定ならネイティブ転送です。 ブラウザーのリダイレクト対応のプラットフォーム制限はメディア権限を参照してください。
-- `imageDecrypt` は AES-CBC、UTF-8 の鍵と IV を宣言し、ドメイン一覧は使いません。通常の画像はそのまま扱い、それ以外は復号後に画像形式を検証してからキャッシュします。
+- `imageDecrypt` はドメイン一覧を使わず、固定 UTF-8 `key`/`iv` の AES-CBC（厳密な PKCS#7）、巡回 XOR（`type: 'xor'`、1〜256 バイトの UTF-8 鍵。`bytes` 省略時は Base64 テキスト全体を巡回 XOR、`bytes` 指定時は生バイナリの先頭 N バイトのみ巡回 XOR）、および `base:<key>:<mime>:<urlsafe-base64-ct>` エンベロープ（`type: 'base-envelope'`、SHA-256 導出 AES-256-ECB/PKCS#7）に対応します。`bytes` を指定する場合（`null` を含む）は 1〜20971520 の整数である必要があり、非整数・数値以外の型・範囲外は無効な設定です。通常の画像はそのまま扱い、それ以外は復号後に画像形式を検証してからキャッシュします。
+- `aes-cbc-file` — URL パスの末尾の最初のドットより前の UTF-8 文字列から MD5 を計算し、16 バイトの結果を AES-128-CBC の鍵と IV に使います。
+- `aes-ecb` — 固定 UTF-8 鍵は 16、24、32 バイトのいずれかです。両方式の既定のパディングは `padding: "pkcs7"`。 `padding: "none"` の場合、暗号文は 16 バイトの倍数にしてください。
 
 ```js
 imageDecrypt: {
@@ -268,7 +274,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### 分離とセキュリティ
 
-- 各プラグインは **独立した** JS 環境（それぞれ専用のヘッドレス WebView）で動き、互いのグローバルは見えません。ネイティブブリッジは呼び出し元の環境を識別するため、別のプラグインになりすませません。
+- 各プラグインは **独立した** JS 環境（Android・Apple・Web ではそれぞれ専用の QuickJS エンジン、Windows ではそれぞれ専用のヘッドレス WebView2）で動き、互いのグローバルは見えません。ネイティブブリッジは呼び出し元の環境を識別するため、別のプラグインになりすませません。
 - 各プラグインは **独立した Cookie 保管場所** を持ち、リクエストは自分の Cookie だけを送り、保存します。
 - Secure Cookie は HTTP では送りません。認証ページを開くときやブラウザ Cookie の取り込みは、インストール済みプラグインの `domains` で確認し、取得できるセキュリティ属性と有効期限を保持します。サイトの Cookie を消去するかアンインストールすると、対応するブラウザセッションを閉じ、そのサイトのブラウザ Cookie も消去します。ブラウザのサイト Cookie はシステムで共有されるため、同じサイトを宣言したプラグインも影響を受けます。
 - `domains` はプラグインの所属サイト（登録可能ドメイン、サブドメインを含む）を宣言します。これらのサイトの Cookie だけが内蔵ブラウザと同期され（Cloudflare 認証とウェブログインで共用）、ブラウザモードの `network.origin` もこれらに属する必要があります。省略時は `homepage`、`network.origin`、`account.cookieUrl/loginUrl` から推定します。
@@ -348,6 +354,10 @@ async resolveGameResource(workId, resourceId, channelId) {}
 
 `interaction(workId, {type, value}) → [{type, value, canUnset?}]` · `type: like | favorite | rating`
 
+- `favorites({folder?, page, cursor?}) → {items, hasNext, cursor?}` 現在のアカウントのお気に入りをページごとに取得します。フォルダを省略すると全件が対象です。
+- `favoriteFolders() → [{id, name}]` フォルダ名と文字列 ID を返します。
+- `favoriteTarget: true` · `interaction(workId, {type: 'favorite', value: true, folder})` 操作メソッドと一緒に宣言すると保存先を指定できます。サーバーで確認後、お気に入りの状態に同じ `folder` を含めて返します。
+
 `detail.relatedSections` は実際の関連性ごとに作品を分類します。`related(workId, {page, cursor})` は `WorkPage` を返します。カーソルに認証情報を含めないでください。`resolveLink(id)` は宣言済みの共有リンクだけを解決し、正式な作品 ID を返します。
 
 ### 一覧：`feed` / `search`
@@ -422,9 +432,9 @@ WorkItem の全フィールドに加えて：
 - 複数話の動画は `detail(id).chapters` で再生順の `[{ id, title }]` を返します。各 `id` は安定している必要があり、画質や一時的なメディア URL で代用してはいけません。アプリは同じ ID でエピソード選択、進捗の保存、ダウンロード、続きからの再生を行い、`videos(id, episodeId)` でその話のリソースを取得します。単話は `singleChapterId`、なければ `'_'` です。
 - `format` を省略すると MP4 の直接リンクとして再生・ダウンロードします。HLS は `format: 'hls'` を返し、`media` 権限を宣言する必要があります。
 - `type: 'video', category: 'live'` は三次元の公開ライブ配信です。ホームとカテゴリは画像カードのみ。`videos()` は現在の公開ルームの HLS を返し、非公開・有料・オフラインのルームを再生可能として返さないでください。ローリング再生に対応し、再生位置の復元・保存とダウンロードは行いません。録画は明示的な操作で開始し、初期ウィンドウより新しいセグメントのみを保存します。停止・アプリ終了で終了し、再起動後に再開しません。独立したメディアセッションとバックグラウンドタスクで各セグメントを検証・復号して完全なローカルリストを保存します。再接続時にメディアを再解決し、符号化の境界や長時間録画は分割されます。失敗時も保存済み内容は保持します。多重化 MPEG-TS のみ対応し、MAP/fMP4、低遅延 PART、BYTERANGE、GAP は非対応です。
-- VOD は `#EXT-X-ENDLIST` のある完全で連続した MPEG-TS または fMP4 が必要です。fMP4 はメディアの前にある単一の `#EXT-X-MAP` 初期化セグメントのみ対応し、切り替えやバイト範囲には非対応です。初期化とメディアを認可・検証してローカルに書き換え、オフライン再生とエクスポートにも初期化セグメントを含めます。ライブは引き続き MPEG-TS のみで、ローリングリストと discontinuity に対応します。両者は `METHOD=AES-128`、`KEYFORMAT=identity` の CBC/PKCS7 を16バイトの鍵で復号します。メディア IV は明示値またはシーケンスから導出し、暗号化された初期化セグメントは明示 IV が必要です。鍵はセッション内のメモリのみです。SAMPLE-AES、他の KEYFORMAT、BYTERANGE、GAP は非対応で、VOD は discontinuity も拒否します。`#EXT-X-TOKEN` は除去します。
+- VOD は `#EXT-X-ENDLIST` のある完全な MPEG-TS または fMP4 が必要です。fMP4 はメディアの前にある単一の `#EXT-X-MAP` 初期化セグメントのみ対応し、切り替えやバイト範囲には非対応です。初期化とメディアを認可・検証してローカルに書き換え、オフライン再生とエクスポートにも初期化セグメントを含めます。VOD・ライブともに `#EXT-X-DISCONTINUITY` に対応し、ネイティブ再生は epoch ごとにリマックス文脈と初期化セグメントを再構築します。両者は `METHOD=AES-128`、`KEYFORMAT=identity` の CBC/PKCS7 を16バイトの鍵で復号します。メディア IV は明示値またはシーケンスから導出し、暗号化された初期化セグメントは明示 IV が必要です。鍵はセッション内のメモリのみです。SAMPLE-AES、他の KEYFORMAT、BYTERANGE、GAP は非対応です。`#EXT-X-TOKEN` は除去します。
 - HLS プレイリストと MPEG-TS セグメントは PNG `roUd` ラッパー（非圧縮または zlib 圧縮）に対応します。展開後に解析・検証・復号し、展開後もプレイリスト 2 MiB、セグメント 32 MiB の制限を適用します。プラグインは引き続き `format: 'hls'` を返し、追加権限は不要です。
-- 再生時は `127.0.0.1` だけにバインドしたランダムなポートとランダムなトークンを使い、限定された URL 登録から検証済みのセグメントを必要に応じて読み出します。セッションを閉じるとリクエストは取り消されます。HLS のオフラインダウンロードは現在 Android のみで、セグメントごとに検証して SHA-256 を保存し、再開と取り消しができ、最後に Media3 で MP4 にまとめます。完全なファイルだけがオフラインライブラリに入ります。 fMP4 は初期化とメディアを順に保存し、Media3 の TS 変換を使用しません。
+- 再生時は `127.0.0.1` だけにバインドしたランダムなポートとランダムなトークンを使い、限定された URL 登録から検証済みのセグメントを必要に応じて読み出します。セッションを閉じるとリクエストは取り消されます。ネイティブのオフラインダウンロードはセグメントごとに検証して SHA-256 を保存し、再開と取り消しができ、単一トラック MPEG-TS をシーク用の `sidx` 索引付き fMP4 にまとめます。`#EXT-X-DISCONTINUITY` の前後で初期化パラメータが非互換な場合は復号済みローカル `.m3u8` と TS セグメントとして保存します。fMP4 は初期化とメディアを順に保存し、完全なファイルだけがオフラインライブラリに入ります。
 
 ### 小説：`textChapter`
 
@@ -445,6 +455,8 @@ async textChapter(id, chapterId) {
 ### オンラインゲーム: `onlineGame`
 
 オンラインゲームのプラグインは `type: 'game', category: 'onlineGame'` を宣言し、作品に `mediaKind: 'game'` を指定します。プレイ時の `onlineGame(workId)` は `{kind: 'html', url, storageId?}` を返します。Flash は `{kind: 'flash', url, player, storageId?}` とし、SWF と同じホストの Ruffle スクリプトを指定します。URL は認証情報のない HTTPS の 443 番ポートに限定します。`storageId` はサイト内の安定した作品 ID で、省略時は workId を使い、認証情報を含めません。
+
+Web では、任意の `resourceDomains` にゲームのサブリソース用ドメインを最大 32 件指定できます。メイン文書と iframe には既存のナビゲーション権限が引き続き適用されます。
 
 
 ### ゲーム：`gameResources` / `resolveGameResource`
@@ -704,7 +716,7 @@ node tools/publish_sources.mjs --commit '<SHA>' --channel metadata --output '<�
 
 `comments` を実装すると `capabilities.comments` が自動的に公開されます。`resolveContentLink` と `searchLink` も同名の能力を公開します。検証済みの読み取りだけを宣言してください。コメントや返信の投稿、評価、通報操作は含みません。
 
-公式コメント実装には Reddit、myfans、Fansly、GalgameX、XVideos、Pornhub Shorties、PicACG、SpankBang、X / Twitter、Telegram が含まれます。閲覧範囲は元サイトの権限に従います。X / Twitter と Telegram はログインが必要で、Telegram はディスカッションが有効な投稿に対応します。直接表示できない添付には正確な元コメントへのリンクを残します。
+公式コメント実装には Reddit、MRDS、myfans、Fansly、GalgameX、XVideos、Pornhub Shorties、PicACG、SpankBang、X / Twitter、Telegram が含まれます。閲覧範囲は元サイトの権限に従います。X / Twitter と Telegram はログインが必要で、Telegram はディスカッションが有効な投稿に対応します。直接表示できない添付には正確な元コメントへのリンクを残します。
 
 ```js
 // WorkItem / WorkDetail / SubscriptionPost: { ..., commentsAvailable?: boolean }
@@ -729,6 +741,12 @@ searchLink(url, request) // WorkPage
 `Park.comments.html(html, baseUrl)` はテキスト、改行、リンク、画像、引用を安全な断片へ変換し、実行可能な内容を除去します。`Park.comments.text(text)` は平文中の明示的な HTTP(S) URL をリンクに分離します。`Park.comments.url(value, baseUrl)` は有効な HTTP(S) URL、または null を返します。画像、プロフィール、本文の URL に userinfo を含めてはいけません。フレームワークは構造化データを描画し、原サイトの HTML を実行しません。サイト固有の解析はプラグインで行い、通信は `this.http` を使います。
 
 `resolveContentLink` は正確なホスト、検証済みのパスとパラメーターを識別し、対象外は null を返します。作品は `type: 'work'`、原サイト検索は `type: 'search'`、その他の安全なページは `type: 'external'` を使えます。プロフィール、コメントのアンカー、日付、投稿番号、再生時刻を作品と誤認しないでください。`searchLink` は完全な元 URL を受け取り、検索語、フィルター、分類、ページングを保持して既存の WorkPage を返します。検索語だけを取り出して他の条件を捨てたり、書き込み用エンドポイントへアクセスしたりしないでください。未認識リンクには元ページを開く手段を残します。
+
+## 読み取り専用の動画コメント
+
+`capabilities.danmaku` · `danmaku(workId, {episodeId, context})` → `{items: [{id, time, text, likes?}]}`
+
+内蔵プレーヤーでは初期状態で無効です。有効にしたときだけ作品とエピソードごとに取得します。時刻は各話の冒頭からの秒数です。最大 10,000 件で、安定した文字列 ID と 256 UTF-16 コード単位以内のプレーンテキストを返します。取得失敗時はエラーを投げます。ホストは時刻順に並べて重複を除き、同時に最大 4 件を表示します。
 
 ## 読み取り専用のライブチャット
 
@@ -766,7 +784,7 @@ liveChatEvent(state, event) {
 - 元サイトの用途に合わせ、`images` は URL 文字列または `{url, thumbnail?}` を受け取ります。`url` は拡大表示用、`thumbnail` は一覧のサムネイルです。別サイズがない場合は同じ URL を使用します。大画像 URL で重複を除き、対応するサムネイルを保持します（最大100件）。両方に同じ HTTPS 検証を適用します。一覧と詳細の表紙も元サイトに合わせ、ファイル名の推測や会員制限の回避は行いません。画像オブジェクトにはアプリ 0.11.0 以降が必要です。
 - `metadataMagnets(id)` は最大500件の `{url, name, size?, date?, tags?: string[]}` を返します。有効な `magnet:?xt=urn:btih:...` のみ許可し、ハッシュで重複排除します。情報と磁力リンクは個別に読み込み・再試行し、切替や閉じる操作で旧要求を中止します。コピーと外部起動は利用者操作時のみ、JAV 検索には実際の品番を使います。
 
-`browseLayout: 'list'` または `'grid'` はサイト内、カテゴリ、絞り込み結果、検索の表示を指定します。小説はテキスト一覧、記事と投稿は専用の表示、音声フォルダは元の階層を維持します。ホームと分野ページは常にカードを使い、表紙がない場合は内容別のアイコンを表示します。
+`browseLayout: 'list'` または `'grid'` はサイト内、カテゴリ、絞り込み結果、検索の表示を指定します。小説はテキスト一覧、記事と投稿は専用の表示、音声フォルダは元の階層を維持します。ホームと分野ページではサイトごとに横一列に並べます。表紙がない場合、小説は文字の表紙、音声はコンパクトなカード、その他は種類別のアイコンを表示します。
 
 
 フォームの action、隠しフィールド、ページ送り、リダイレクトはサイトから取得し、固定のパス・フィールド・パラメータ一覧で制限しません。ネイティブ媒体ヘッダーは `requestHeaders: {'x-cdn-auth': {scope: 'playback-origin'}}` とし、拡張子によらず現在の再生元と同一オリジンの許可済みリソースだけに送ります。
@@ -774,3 +792,5 @@ liveChatEvent(state, event) {
 ## 酒場
 
 酒場ソースは `type: 'tavern', category: 'tavern'` を宣言し、一覧項目に `mediaKind: 'tavern'` と `tavernKind: 'character' | 'lorebook'` を設定します。`tavernAsset(id)` の実装で能力が自動公開されます。完全な JSON は `{kind, format: 'json', data}`、標準カード情報を含む PNG は `{kind: 'character', format: 'png', url}` を返します。URL と全リダイレクトは宣言ドメイン内の認証情報を含まない公開 HTTPS に限り、上限は 12 MiB です。表紙のみの画像や外部スクリプトを使わないでください。
+
+共通 Rust サービスを使うクライアントと Web サーバーは `{kind: 'character', format: 'charx', url}` にも対応します。アーカイブ直下の `card.json` を JSON キャラクターカードとして保存します。アーカイブは一時ファイルに書き込み、上限は 192 MiB です。展開後のカードの上限は 12 MiB です。

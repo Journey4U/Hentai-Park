@@ -36,8 +36,8 @@ public sealed class AppSettings
             [SettingsDomain.Appearance] =
             [
                 "themeMode", "seedColor", "useSystemAccent", "language", "refreshRate",
-                "gridColumns", "albumColumns", "albumCollapsed", "desktopScale",
-                "domainOrder", "homeCategories", "homeDimension", "homeMedia",
+                "gridColumns", "previewColumns", "albumColumns", "albumCollapsed", "desktopScale",
+                "domainOrder", "homeCategories", "homeDimension", "homeMedia", "homePreferLatest",
                 "homeSources", "homeSourceOrder", "homeExpandedDomains", "homeHiddenSources",
             ],
             [SettingsDomain.Reader] =
@@ -60,7 +60,7 @@ public sealed class AppSettings
             [SettingsDomain.Video] = ["danmakuArea", "voiceBackgroundPlayback"],
             [SettingsDomain.Network] =
             [
-                "dataSavingMode", "proxy", "imageConcurrency", "cacheLimitMb",
+                "dataSavingMode", "siteDnsFallback", "imageConcurrency", "cacheLimitMb",
                 "downloadConcurrency", "downloadSiteConcurrency", "downloadTaskConcurrency",
                 "downloadWifiOnly", "downloadDirectory", "pdfPagesPerFile",
             ],
@@ -81,12 +81,13 @@ public sealed class AppSettings
             [SettingsDomain.Subscriptions] =
             [
                 "subscriptionUpdateHours", "subscriptionNotifications", "subscriptionNotificationPreview",
+                "tavernApiBase", "tavernModel", "tavernTemperature", "tavernMaxTokens",
             ],
             [SettingsDomain.Search] =
             [
                 "rememberedFilters", "rankingSelection", "searchHistories", "tagDownloadReminders",
-                "tagDownloadIgnoredSources", "aggregateExcluded", "autoTranslateContent",
-                "translateEngine", "translateTargets",
+                "tagDownloadIgnoredSources", "aggregateExcluded", "autoTranslateContent", "autoTranslateSearch",
+                "translateEngine", "translateTargets", "onlineSearchSuggestions",
             ],
             [SettingsDomain.Filter] =
             [
@@ -102,6 +103,34 @@ public sealed class AppSettings
 
     private readonly Lock _lock = new();
     private JsonObject _values = [];
+    private long _privacyGeneration;
+    public readonly record struct PlaybackHistoryScope(long Generation, bool Enabled);
+
+    public PlaybackHistoryScope BeginPlaybackHistory()
+    {
+        lock (_lock) return new(_privacyGeneration, !Incognito);
+    }
+
+    public bool MaySavePlayback(PlaybackHistoryScope scope)
+    {
+        lock (_lock) return scope.Enabled && scope.Generation == _privacyGeneration && !Incognito;
+    }
+
+    public void CommitPlaybackIfAllowed(PlaybackHistoryScope scope, Action publish)
+    {
+        lock (_lock)
+            if (MaySavePlayback(scope)) publish();
+    }
+
+    private static bool PrivateMode(JsonObject values) =>
+        values["incognito"] is JsonValue node && node.TryGetValue<bool>(out var enabled) && enabled;
+
+    // 恢复和加载设置也可能切换无痕模式；不让已打开的播放器取得新的保存许可。
+    private void ReplaceValuesLocked(JsonObject values)
+    {
+        if (PrivateMode(values) != PrivateMode(_values)) _privacyGeneration++;
+        _values = values;
+    }
     private Task _pendingWrite = Task.CompletedTask;
 
     public const uint DefaultSeedColor = 0xFFC96442;
@@ -117,6 +146,8 @@ public sealed class AppSettings
     ];
 
     public event Action<SettingsDomain, string>? Changed;
+    public event Action? CoverPrivacyChanged;
+    public event Action? HistoryPrivacyChanged;
 
     public bool FreshInstall { get; private set; }
 
@@ -128,7 +159,7 @@ public sealed class AppSettings
         {
             lock (_lock)
             {
-                _values = [];
+                ReplaceValuesLocked([]);
                 FreshInstall = true;
             }
             return;
@@ -148,11 +179,15 @@ public sealed class AppSettings
             throw;
         }
 
+        var values = parsed as JsonObject ?? [];
+        // Retire legacy credentials. The local override lives outside portable preferences.
+        var removedProxy = values.Remove("proxy");
         lock (_lock)
         {
-            _values = parsed as JsonObject ?? [];
+            ReplaceValuesLocked(values);
             FreshInstall = _values.Count == 0;
         }
+        if (removedProxy) await FlushAsync(ct).ConfigureAwait(false);
     }
 
     public JsonObject? RememberedFilters(string scope)
@@ -161,6 +196,7 @@ public sealed class AppSettings
             return (_values["rememberedFilters"] as JsonObject)?[scope]?.DeepClone() as JsonObject;
     }
 
+    public bool AutoTranslateSearch { get => GetBool("autoTranslateSearch", false); set => Set("autoTranslateSearch", value); }
     public bool AutoTranslateContent { get => GetBool("autoTranslateContent", false); set => Set("autoTranslateContent", value); }
     public bool TagDownloadReminders
     {
@@ -191,6 +227,18 @@ public sealed class AppSettings
 
     public bool AllowsGameReply(string source) => GetStringList("replyWithoutAsking").Contains(source, StringComparer.Ordinal);
 
+    public IReadOnlyList<string> GameReplyPermissions => GetStringList("replyWithoutAsking");
+
+    public void RevokeGameReply(string source)
+    {
+        lock (_lock)
+        {
+            var allowed = GetStringList("replyWithoutAsking");
+            if (allowed.RemoveAll(item => item == source) == 0) return;
+            SetNode("replyWithoutAsking", new JsonArray(allowed.Select(value => JsonValue.Create(value)).ToArray()));
+        }
+    }
+
     public void RememberGameReply(string source)
     {
         lock (_lock)
@@ -211,6 +259,12 @@ public sealed class AppSettings
             else all[scope] = preset.DeepClone();
             SetNode("rememberedFilters", all);
         }
+    }
+
+    public int DesktopScale
+    {
+        get => Math.Clamp(GetInt32("desktopScale", 100), 75, 200);
+        set => Set("desktopScale", Math.Clamp(value, 75, 200));
     }
 
     public string ThemeMode
@@ -243,6 +297,19 @@ public sealed class AppSettings
         set => Set("libraryDisplay", value ? "grid" : "list");
     }
 
+    public bool VoiceBackgroundPlayback
+    {
+        get => GetBool("voiceBackgroundPlayback", false);
+        set => Set("voiceBackgroundPlayback", value);
+    }
+
+    public int LibraryUpdateHours
+    {
+        get => Math.Max(0, GetInt32("libraryUpdateHours", 0));
+        set => Set("libraryUpdateHours", Math.Max(0, value));
+    }
+    public long LastLibraryUpdate => GetInt64("lastLibraryUpdate", 0);
+
     public void MarkLibraryChecked() => Set("lastLibraryUpdate", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
     public bool HistoryGrid
@@ -255,6 +322,16 @@ public sealed class AppSettings
     {
         get => Math.Clamp(GetInt32("gridColumns", 0), 0, 10);
         set => Set("gridColumns", Math.Clamp(value, 0, 10));
+    }
+
+    public int PreviewColumns
+    {
+        get
+        {
+            var count = GetInt32("previewColumns", 6);
+            return count is >= 2 and <= 8 ? count : 6;
+        }
+        set => Set("previewColumns", Math.Clamp(value, 2, 8));
     }
 
     public int AlbumColumns
@@ -275,10 +352,20 @@ public sealed class AppSettings
         set => Set("homeDimension", value);
     }
 
+    public bool AutoDownloadNew { get => GetBool("autoDownloadNew", false); set => Set("autoDownloadNew", value); }
+    public double NovelSpeechRate { get => Math.Clamp(GetDouble("novelSpeechRate", .5), .2, .8); set => Set("novelSpeechRate", value); }
+    public int NovelAutoScroll { get => Math.Clamp(GetInt32("novelAutoScroll", 30), 10, 100); set => Set("novelAutoScroll", value); }
+
     public string HomeMedia
     {
         get => GetString("homeMedia", "all");
         set => Set("homeMedia", value);
+    }
+
+    public bool HomePreferLatest
+    {
+        get => GetBool("homePreferLatest", false);
+        set => Set("homePreferLatest", value);
     }
 
     public ReaderPageMode ReaderMode
@@ -347,8 +434,8 @@ public sealed class AppSettings
 
     public int NovelFontSize
     {
-        get => Math.Clamp(GetInt32("novelFontSize", 18), 12, 36);
-        set => Set("novelFontSize", Math.Clamp(value, 12, 36));
+        get => Math.Clamp(GetInt32("novelFontSize", 18), 12, 42);
+        set => Set("novelFontSize", Math.Clamp(value, 12, 42));
     }
 
     public string NovelFont
@@ -356,6 +443,16 @@ public sealed class AppSettings
         get => GetString("novelFont", "serif");
         set => Set("novelFont", value);
     }
+
+    public double NovelLineHeight { get => Math.Clamp(GetDouble("novelLineHeight", 1.75), 1.2, 2.8); set => Set("novelLineHeight", Math.Clamp(value, 1.2, 2.8)); }
+    public double NovelLetterSpacing { get => Math.Clamp(GetDouble("novelLetterSpacing", 0), 0, 4); set => Set("novelLetterSpacing", Math.Clamp(value, 0, 4)); }
+    public double NovelMargin { get => Math.Clamp(GetDouble("novelMargin", 32), 8, 48); set => Set("novelMargin", Math.Clamp(value, 8, 48)); }
+    public double NovelParagraphGap { get => Math.Clamp(GetDouble("novelParagraphGap", 14), 0, 36); set => Set("novelParagraphGap", Math.Clamp(value, 0, 36)); }
+    public bool NovelBold { get => GetBool("novelBold", false); set => Set("novelBold", value); }
+    public bool NovelJustify { get => GetBool("novelJustify", false); set => Set("novelJustify", value); }
+    public bool NovelIndent { get => GetBool("novelIndent", true); set => Set("novelIndent", value); }
+
+    public bool NovelKeepScreenOn { get => GetBool("novelKeepScreenOn", false); set => Set("novelKeepScreenOn", value); }
 
     public string NovelTheme
     {
@@ -369,10 +466,16 @@ public sealed class AppSettings
         set => Set("novelTwoColumn", value);
     }
 
-    public string Proxy
+    public bool RedactDiagnosticLog
     {
-        get => GetString("proxy", string.Empty);
-        set => Set("proxy", value.Trim());
+        get => GetString("logMode", "full") == "redacted";
+        set => Set("logMode", value ? "redacted" : "full");
+    }
+
+    public bool SiteDnsFallback
+    {
+        get => GetBool("siteDnsFallback", false);
+        set => Set("siteDnsFallback", value);
     }
 
     public bool DataSavingMode
@@ -435,6 +538,19 @@ public sealed class AppSettings
         set => Set("incognito", value);
     }
 
+    public IReadOnlyList<string> AggregateExcluded
+    {
+        get => GetStringList("aggregateExcluded");
+        set => SetNode("aggregateExcluded", new JsonArray(value.Distinct(StringComparer.Ordinal)
+            .Select(key => JsonValue.Create(key)).ToArray()));
+    }
+
+    public bool OnlineSearchSuggestions
+    {
+        get => GetBool("onlineSearchSuggestions", false);
+        set => Set("onlineSearchSuggestions", value);
+    }
+
     public string LibrarySort { get => GetString("librarySort", "added"); set => Set("librarySort", value); }
     public bool LibrarySortAsc { get => GetBool("librarySortAsc", false); set => Set("librarySortAsc", value); }
     public bool LibraryFilterUnread { get => GetBool("libraryFilterUnread", false); set => Set("libraryFilterUnread", value); }
@@ -481,13 +597,13 @@ public sealed class AppSettings
 
     public int AutoBackupHours
     {
-        get => Math.Clamp(GetInt32("autoBackupHours", 0), 0, 720);
+        get => Math.Clamp(GetInt32("autoBackupHours", 24), 0, 720);
         set => Set("autoBackupHours", Math.Clamp(value, 0, 720));
     }
 
     public int AutoBackupKeep
     {
-        get => Math.Clamp(GetInt32("autoBackupKeep", 5), 1, 50);
+        get => Math.Clamp(GetInt32("autoBackupKeep", 3), 1, 50);
         set => Set("autoBackupKeep", Math.Clamp(value, 1, 50));
     }
 
@@ -503,6 +619,23 @@ public sealed class AppSettings
         set => Set("subscriptionUpdateHours", Math.Max(0, value));
     }
 
+    public bool SubscriptionNotifications
+    {
+        get => GetBool("subscriptionNotifications", false);
+        set => Set("subscriptionNotifications", value);
+    }
+
+    public bool SubscriptionNotificationPreview
+    {
+        get => GetBool("subscriptionNotificationPreview", false);
+        set => Set("subscriptionNotificationPreview", value);
+    }
+
+    public string TavernApiBase { get => GetString("tavernApiBase", "https://api.openai.com/v1"); set => Set("tavernApiBase", value.Trim()); }
+    public string TavernModel { get => GetString("tavernModel", string.Empty); set => Set("tavernModel", value.Trim()); }
+    public double TavernTemperature { get => Math.Clamp(GetDouble("tavernTemperature", 0.8), 0, 2); set => Set("tavernTemperature", Math.Clamp(value, 0, 2)); }
+    public int TavernMaxTokens { get => Math.Clamp(GetInt32("tavernMaxTokens", 2048), 1, 32768); set => Set("tavernMaxTokens", Math.Clamp(value, 1, 32768)); }
+
     public Task AddBlockedTagAsync(string value)
     {
         lock (_lock)
@@ -513,6 +646,11 @@ public sealed class AppSettings
         }
     }
 
+    public JsonObject BlockPresets
+    {
+        get { lock (_lock) return _values["blockPresets"]?.DeepClone() as JsonObject ?? new(); }
+        set => SetNode("blockPresets", value.DeepClone());
+    }
     public JsonObject BlockedIdentities(bool authors)
     {
         lock (_lock)
@@ -637,13 +775,22 @@ public sealed class AppSettings
                 await restore().ConfigureAwait(false);
                 var contents=await File.ReadAllTextAsync(AppPaths.SettingsFile,CancellationToken.None).ConfigureAwait(false);
                 var loaded=JsonNode.Parse(contents) as JsonObject ?? throw new JsonException();
+                var removedProxy = loaded.Remove("proxy");
+                bool coversChanged,privacyChanged;
                 lock (_lock)
                 {
                     foreach(var (key,revision) in edited)
                         if(revision>start) loaded[key]=_values[key]?.DeepClone();
-                    _values=loaded;
+                    var oldCover=BlurCovers;
+                    var oldPrivate=Incognito;
+                    ReplaceValuesLocked(loaded);
+                    coversChanged=oldCover!=BlurCovers;
+                    privacyChanged=oldPrivate!=Incognito;
                     FreshInstall=false;
                 }
+                if (removedProxy) await WriteCurrentAsync(CancellationToken.None).ConfigureAwait(false);
+                if(coversChanged)CoverPrivacyChanged?.Invoke();
+                if(privacyChanged)HistoryPrivacyChanged?.Invoke();
             });
         }
     }
@@ -665,7 +812,46 @@ public sealed class AppSettings
         }
     }
 
-    public bool AskCategoryOnFavorite => GetBool("askCategoryOnFavorite", false);
+    public JsonObject GetRankingSelection()
+    {
+        lock (_lock)
+            return _values["rankingSelection"] is JsonObject selection
+                ? (JsonObject)selection.DeepClone()
+                : new JsonObject();
+    }
+
+    public void UpdateRankingSelection(Action<JsonObject> mutate)
+    {
+        JsonObject next;
+        lock (_lock)
+        {
+            next = _values["rankingSelection"] is JsonObject selection
+                ? (JsonObject)selection.DeepClone()
+                : new JsonObject();
+        }
+        mutate(next);
+        SetNode("rankingSelection", next);
+    }
+
+    public string RankingDetailDestination(string category)
+    {
+        lock (_lock)
+            return _values["rankingSelection"] is JsonObject selection && selection["detailSources"] is JsonObject byCategory &&
+                byCategory[category] is JsonValue value && value.TryGetValue<string>(out var source) ? source : "";
+    }
+
+    public string MetadataSearchDestination(string category)
+    {
+        lock (_lock)
+            return _values["rankingSelection"] is JsonObject selection && selection["searchSources"] is JsonObject byCategory &&
+                byCategory[category] is JsonValue value && value.TryGetValue<string>(out var source) ? source : "";
+    }
+
+    public bool AskCategoryOnFavorite
+    {
+        get => GetBool("askCategoryOnFavorite", false);
+        set => Set("askCategoryOnFavorite", value);
+    }
 
     private bool GetBool(string key, bool fallback)
     {
@@ -722,6 +908,8 @@ public sealed class AppSettings
         lock (_lock)
         {
             if (JsonNode.DeepEquals(_values[key], node)) return;
+            if (key == "incognito" && node is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled != PrivateMode(_values))
+                _privacyGeneration++;
             _values[key] = node;
             domain = DomainOf(key) ?? SettingsDomain.Maintenance;
             edited[key]=++editRevision;
@@ -731,6 +919,8 @@ public sealed class AppSettings
                 catch(UnauthorizedAccessException) { }
             });
         }
+        if(key=="blurCovers")CoverPrivacyChanged?.Invoke();
+        if(key=="incognito")HistoryPrivacyChanged?.Invoke();
         Changed?.Invoke(domain, key);
     }
 }

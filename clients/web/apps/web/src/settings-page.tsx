@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { StatusMessage, applySeedTheme, confirmAction, hexToSeedColor, seedColorToHex, showToast } from '@hentai-park/design-system';
 import { api } from './api.js';
-import { BlockPreferences } from './block-preferences.js';
+import { BlockPreferences, normalizeBlockDraft } from './block-preferences.js';
 import { CollectionPreferences } from './collection-preferences.js';
-import { FilePicker } from './file-picker.js';
+import { BackupControls, useBackupDraft } from './settings-backup.js';
+import { SettingsIndex } from './settings-index.js';
 import { SourceOrderPreferences } from './home-preferences.js';
 import { languageNames, t } from './i18n.js';
 import { LanguageTools } from './language-tools.js';
@@ -11,78 +12,73 @@ import { MaintenanceStatus } from './maintenance-status.js';
 import { resolveThemePreference, setThemeMode } from './native.js';
 import { PageHeader, StateView, errorMessage, useAsync } from './page-ui.js';
 import { PreferenceFields, comicKeys, novelKeys } from './preference-fields.js';
+import { TavernConnectionEditor } from './tavern-connections.js';
 import { RuntimeSettings } from './runtime-settings.js';
 import { StorageControls } from './storage-controls.js';
 
-export const settingsSectionTitles = {
-  appearance: '外观',
-  reading: '阅读',
-  shortVideo: '短视频',
-  shelf: '收藏与下载',
-  search: '搜索与翻译',
-  network: '网络',
-  privacy: '隐私与安全',
-  subscriptions: '订阅与通知',
-  filter: '内容过滤',
-  storage: '存储',
-  backup: '备份',
-  about: '关于',
-} as const;
+import { ActiveRoot, settingsSectionTitles } from './app/app-context.js';
+export { settingsSectionTitles };
 
-const SEED_PRESETS = ['#2f6fae', '#6366f1', '#ec4899', '#10b981', '#f59e0b', '#8b5cf6'];
+const SEED_PRESETS = ['#c96442', '#b8862f', '#5f8a62', '#4f6fb8', '#8a5c9e', '#c25878'];
+
+const settingsKeyGroups: Record<string, string[]> = {
+  appearance: ['theme', 'seedColor', 'language', 'gridColumns', 'previewColumns', 'homePreferLatest', 'albumColumns', 'albumCollapsed', 'homeSourceOrder', 'homeHiddenSources'],
+  reading: [...comicKeys, ...novelKeys, 'novelSpeechRate'],
+  playback: ['playbackRate', 'danmakuArea', 'voiceBackgroundPlayback'],
+  shortVideo: ['shortVideoPreloadCount', 'shortVideoRetainedCount'],
+  shelf: ['pdfPagesPerFile', 'askCategoryOnFavorite', 'librarySort', 'librarySortAsc', 'libraryDisplay', 'historyDisplay', 'downloadDisplay', 'libraryFilterKind', 'libraryFilterDownloaded', 'libraryFilterUnread', 'badgeUnread', 'badgeDownloaded', 'badgeSource', 'libraryUpdateHours', 'updateOnlyMultiChapter', 'updateSkipUnread', 'updateSkipNotStarted', 'autoDownloadNew', 'deleteAfterRead', 'siteConcurrency', 'taskConcurrency', 'pageConcurrency'],
+  search: ['autoTranslateContent', 'autoTranslateSearch', 'tagDownloadReminders', 'contentTranslationEnabled', 'translateTargets', 'aggregateExcluded', 'tagDownloadIgnoredSources'],
+  network: ['dataSavingMode', 'imageConcurrency', 'autoSourceUpdates'],
+  privacy: ['incognito', 'onlineSearchSuggestions', 'coverBlur', 'appLockEnabled', 'appLockAfter', 'ageConfirmed'],
+  subscriptions: ['subscriptionsEnabled', 'subscriptionIntervalMs', 'notificationsEnabled'],
+  filter: ['hidePreviews', 'blockedWords', 'blockedAuthors', 'blockedWorks', 'blockedTagAliases', 'blockPresets', 'blockedAuthorWorks'],
+  storage: ['cacheLimitMb'],
+  backup: ['autoBackupHours', 'autoBackupKeep'],
+};
+
+const stableValue = (value: unknown) => JSON.stringify(value, (_key, item) => {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+  return Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)));
+});
 
 export function SettingsPage({ navigate }: { navigate: (url: string) => void }) {
-  const [pendingBackup, setPendingBackup] = useState<Record<string, unknown>>();
-  const [pendingParkbakFile, setPendingParkbakFile] = useState<File>();
-  const [preview, setPreview] = useState<Awaited<ReturnType<typeof api.backupPreview>>>();
+  const backupDraft = useBackupDraft();
   const state = useAsync(() => Promise.all([api.session.get(), api.settings(), api.diagnostics()]), []);
   const [settings, setSettings] = useState<Record<string, unknown>>({});
-  const [version, setVersion] = useState(0);
+  const [savedSettings, setSavedSettings] = useState<Record<string, unknown>>({});
+  const [version, setVersion] = useState<number>();
   const [saveMessage, setSaveMessage] = useState('');
-  const [backupMessage, setBackupMessage] = useState('');
   const [pinDraft, setPinDraft] = useState('');
   const [currentPin, setCurrentPin] = useState('');
   const [hasPin, setHasPin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [external, setExternal] = useState(false);
-  const [include, setInclude] = useState([
-    'sourceRegistry',
-    'sourceSettings',
-    'works',
-    'chapters',
-    'categories',
-    'history',
-    'library',
-    'subscriptions',
-    'subscriptionSeen',
-    'subscriptionEvents',
-    'eventReadStates',
-    'novelNotes',
-    'tavernAssets',
-    'tavernEdits',
-    'tavernConversations',
-    'tavernConnections',
-    'worldbookTerms',
-    'subscriptionEventTargets',
-    'settings',
-  ]);
   const currentVersion = useRef(version);
   currentVersion.current = version;
 
-  useEffect(() => {
-    if (state.data) {
-      setHasPin(state.data[0].hasPin === true);
-      setSettings(state.data[1].settings);
-      setVersion(state.data[1].version);
+  // Mount inputs with their saved values. A retry of the same revision must
+  // leave the draft alone, including when the first revision was zero.
+  useLayoutEffect(() => {
+    if (!state.data) return;
+    const [session, snapshot] = state.data;
+    setHasPin(session.hasPin === true);
+    if (currentVersion.current !== undefined) {
+      if (currentVersion.current !== snapshot.version) setExternal(true);
+      return;
     }
+    setSettings(snapshot.settings);
+    setSavedSettings(snapshot.settings);
+    setVersion(snapshot.version);
   }, [state.data]);
 
   useEffect(() => {
-    const check = () => {
+    const check = (event: Event) => {
+      const types = (event as CustomEvent<{eventTypes?: string[]}>).detail?.eventTypes;
+      if (types && !types.some(type => ['sync.required', 'account.updated', 'backup.restored'].includes(type))) return;
       void api
         .settings()
         .then((value) => {
-          if (value.version !== currentVersion.current) setExternal(true);
+          if (currentVersion.current !== undefined && value.version !== currentVersion.current) setExternal(true);
         })
         .catch((error) => setSaveMessage(errorMessage(error)));
     };
@@ -99,6 +95,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     try {
       const value = await api.settings();
       setSettings(value.settings);
+      setSavedSettings(value.settings);
       setVersion(value.version);
       currentVersion.current = value.version;
       setExternal(false);
@@ -108,7 +105,24 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     }
   };
 
+  const dirty = (key: string) => stableValue(settings[key]) !== stableValue(savedSettings[key]);
+  const unsaved = Object.keys(settingsKeyGroups).filter(section => settingsKeyGroups[section]!.some(dirty));
+
+  // A write returns the complete server snapshot. Preserve other sections and any edits made in flight.
+  function mergeSaved(latest: Record<string, unknown>, submitted: Record<string, unknown>) {
+    setSavedSettings(latest);
+    setSettings(prior => {
+      const next = { ...latest };
+      for (const [key, value] of Object.entries(prior)) {
+        const baseline = Object.hasOwn(submitted, key) ? settings[key] : savedSettings[key];
+        if (stableValue(value) !== stableValue(baseline)) next[key] = value;
+      }
+      return next;
+    });
+  }
+
   const save = async () => {
+    if (busy || external || version === undefined) return;
     const invalid = document.querySelector<HTMLInputElement>('.settings-section-content input:invalid');
     if (invalid) {
       let ancestor: HTMLElement | null = invalid.parentElement;
@@ -123,107 +137,23 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     setBusy(true);
     setSaveMessage(t('正在保存…'));
     try {
-      const value = await api.updateSettings(settings, version);
-      setSettings(value.settings);
+      const allowed = new Set(settingsKeyGroups[active] ?? []);
+      const patch = Object.fromEntries(Object.entries(settings).filter(([key, value]) =>
+        allowed.has(key) && stableValue(value) !== stableValue(savedSettings[key])));
+      if (!Object.keys(patch).length) {
+        setSaveMessage(t('没有需要保存的更改'));
+        return;
+      }
+      if (active === 'filter') normalizeBlockDraft(patch);
+      const value = await api.updateSettings(patch, version);
+      mergeSaved(value.settings, patch);
       setVersion(value.version);
       currentVersion.current = value.version;
       setExternal(false);
-      setSaveMessage(t('设置已保存'));
-      if (settings.ageConfirmed !== true) window.dispatchEvent(new Event('hp:recheck-session'));
+      setSaveMessage(t('已保存 {section}', { section: t(titles[active]) }));
+      if (patch.ageConfirmed === false) window.dispatchEvent(new Event('hp:recheck-session'));
     } catch (error) {
       setSaveMessage(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const confirmSensitiveExport = async () => {
-    const hasSensitive = include.some((k) => ['accounts', 'cookies', 'tavernConnectionSecrets'].includes(k));
-    if (!hasSensitive) return true;
-    return confirmAction({
-      title: t('备份包含未加密的账号或密钥'),
-      description: t('你勾选了站点账号、Cookie 或模型 API 密钥。导出的备份文件以明文或压缩格式存储这些凭据，请勿公开分享。确认继续导出？'),
-      confirmLabel: t('确认导出'),
-      danger: true,
-    });
-  };
-
-  const exportBackup = async (format: 'parkbak' | 'json') => {
-    if (!(await confirmSensitiveExport())) return;
-    if (format === 'parkbak') {
-      const link = document.createElement('a');
-      link.href = api.backupExportParkbakUrl(include);
-      link.download = `hentai-park-${new Date().toISOString().slice(0, 10)}.parkbak`;
-      link.click();
-      setBackupMessage(t('已触发 .parkbak 备份下载（兼容 Android 客户端）'));
-      return;
-    }
-    setBusy(true);
-    try {
-      const value = await api.backupExport(include);
-      const blob = new Blob([JSON.stringify(value)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'hentai-park-backup.json';
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setBackupMessage(t('备份已导出'));
-    } catch (error) {
-      setBackupMessage(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const importBackup = async (file: File) => {
-    setPendingBackup(undefined);
-    setPendingParkbakFile(undefined);
-    setPreview(undefined);
-    setBusy(true);
-    setBackupMessage('');
-    try {
-      if (file.size > 128 * 1024 * 1024 - 4096) throw new Error(t('备份超过128MiB限制，请按分区分别导入。'));
-      const isGzipOrParkbak = /\.parkbak$|\.gz$/i.test(file.name) || file.type === 'application/gzip';
-      if (isGzipOrParkbak) {
-        const value = await api.backupPreviewParkbak(file);
-        setPendingParkbakFile(file);
-        setPreview(value);
-      } else {
-        let backup: Record<string, unknown>;
-        try {
-          backup = JSON.parse(await file.text()) as Record<string, unknown>;
-        } catch {
-          throw new Error(t('无法读取备份文件，请选择有效的 .parkbak 或 JSON 备份。'));
-        }
-        const value = await api.backupPreview(backup);
-        setPendingBackup(backup);
-        setPreview(value);
-      }
-      setBackupMessage(t('预览完成，尚未写入当前实例。'));
-    } catch (error) {
-      setBackupMessage(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const confirmImport = async () => {
-    if (!pendingBackup && !pendingParkbakFile) return;
-    setBusy(true);
-    try {
-      const value = pendingParkbakFile
-        ? await api.backupImportParkbak(pendingParkbakFile)
-        : await api.backupImport(pendingBackup!);
-      if (value.imported !== true) throw new Error(t('服务端未确认导入完成'));
-      setBackupMessage(t('备份已合并，请加载最新设置和相关页面。'));
-      setPendingBackup(undefined);
-      setPendingParkbakFile(undefined);
-      setPreview(undefined);
-      setExternal(true);
-      showToast(t('备份导入成功'), 'success');
-    } catch (error) {
-      setBackupMessage(errorMessage(error));
     } finally {
       setBusy(false);
     }
@@ -250,58 +180,26 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   };
 
   const requested = new URLSearchParams(window.location.search).get('section') ?? '';
-  const backupOptions = [
-    ['works', t('作品')],
-    ['chapters', t('章节')],
-    ['history', t('历史')],
-    ['library', t('收藏')],
-    ['subscriptions', t('订阅')],
-    ['settings', t('应用设置')],
-    ['sourceRegistry', t('站点注册')],
-    ['sourceSettings', t('站点设置')],
-    ['categories', t('分类')],
-    ['subscriptionSeen', t('订阅基线')],
-    ['subscriptionEvents', t('订阅更新历史')],
-    ['eventReadStates', t('事件已读状态')],
-    ['novelNotes', t('小说书签与标注')],
-    ['tavernEdits', t('文本版本历史')],
-    ['tavernAssets', t('酒馆资源')],
-    ['tavernConversations', t('酒馆会话')],
-    ['tavernConnections', t('模型连接设置')],
-    ['worldbookTerms', t('世界书术语词包')],
-    ['tavernConnectionSecrets', t('模型API密钥（敏感）')],
-    ['subscriptionEventTargets', t('更新关联目标')],
-    ['accounts', t('站点账号（敏感）')],
-    ['cookies', t('站点Cookie（敏感）')],
-    ['downloads', t('下载元数据')],
-  ];
-  const backupLabels = Object.fromEntries(backupOptions);
-  const backupGroups = [
-    { title: '作品', keys: ['works', 'chapters', 'history', 'library', 'categories', 'novelNotes', 'downloads'] },
-    { title: '订阅', keys: ['subscriptions', 'subscriptionSeen', 'subscriptionEvents', 'eventReadStates', 'subscriptionEventTargets'] },
-    { title: '站点设置', keys: ['settings', 'sourceRegistry', 'sourceSettings'] },
-    { title: '酒馆', keys: ['tavernAssets','tavernEdits', 'tavernConversations', 'tavernConnections', 'worldbookTerms'] },
-    { title: '隐私与安全', keys: ['tavernConnectionSecrets', 'accounts', 'cookies'] },
-  ];
-  const sections = [
-    'appearance',
-    'reading',
-    'shortVideo',
-    'shelf',
-    'search',
-    'network',
-    'privacy',
-    'subscriptions',
-    'filter',
-    'storage',
-    'backup',
-    'about',
-  ] as const;
-  type Section = (typeof sections)[number];
-  const section = sections.includes(requested as Section) ? (requested as Section) : undefined;
+  type Section = keyof typeof settingsSectionTitles;
+  const section = Object.hasOwn(settingsSectionTitles, requested) ? requested as Section : undefined;
   const active: Section = section ?? 'appearance';
   const titles = settingsSectionTitles;
 
+  const visible = useContext(ActiveRoot);
+  const layout = useRef<HTMLDivElement>(null);
+  const previousSection = useRef(section);
+  useLayoutEffect(() => {
+    if (!visible || !state.data || version === undefined) return;
+    const previous = previousSection.current;
+    previousSection.current = section;
+    if (previous === section || !window.matchMedia('(max-width: 900px)').matches) return;
+    const selector = section ? '.settings-section-content h1'
+      : `.settings-index-link[href="/settings?section=${previous}"]`;
+    const target = layout.current?.querySelector<HTMLElement>(selector);
+    if (!target) return;
+    if (section) target.tabIndex = -1;
+    target.focus({preventScroll: true});
+  }, [visible, section, state.data, version]);
   const link = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
       event.preventDefault();
@@ -309,8 +207,12 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     }
   };
 
-  const immediateSetting = async (key: string, value: unknown) => {
-    if (busy || external) return;
+  const immediateLabels: Record<string, string> = {
+    theme: '主题', seedColor: '主题强调色', language: '界面语言', incognito: '无痕模式',
+    homeCategories: '首页内容与顺序', domainOrder: '首页内容与顺序',
+  };
+  const immediateSetting = async (key: string, value: unknown, label = immediateLabels[key] ?? key) => {
+    if (busy || external || version === undefined) return;
     const previousTheme = resolveThemePreference(settings.theme);
     if (key === 'theme') setThemeMode(resolveThemePreference(value));
     if (key === 'seedColor') applySeedTheme(value as number | string | undefined, resolveThemePreference(settings.theme));
@@ -320,10 +222,10 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       const result = await api.updateSettings({ [key]: value }, currentVersion.current);
       currentVersion.current = result.version;
       setVersion(result.version);
-      setSettings((prior) => ({ ...prior, [key]: value }));
+      mergeSaved(result.settings, { [key]: value });
       if (key === 'theme') setThemeMode(resolveThemePreference(result.settings.theme));
       setExternal(false);
-      setSaveMessage(t('设置已保存'));
+      setSaveMessage(t('已保存 {section}', { section: t(label) }));
     } catch (error) {
       if (key === 'theme') setThemeMode(previousTheme);
       setSaveMessage(errorMessage(error));
@@ -331,54 +233,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       setBusy(false);
     }
   };
-
-  const summary: Record<string, string> = {
-    appearance:
-      t(settings.theme === 'system' ? '跟随系统' : settings.theme === 'light' ? '浅色' : '深色') +
-      ' · ' +
-      (languageNames[String(settings.language ?? '')] ?? t('跟随系统')),
-    reading: t('朗读速度') + ' · ' + String(settings.novelSpeechRate ?? 1) + '×',
-    shortVideo: t('预加载') + ' ' + String(settings.shortVideoPreloadCount ?? 3) + ' · ' + t('保留已看') + ' ' + String(settings.shortVideoRetainedCount ?? 2),
-    shelf: t('下载') + ' · ' + t('管理分类'),
-    search: t('启用内容和多语言搜索翻译'),
-    network: t('管理站点与验证状态'),
-    privacy: [settings.coverBlur ? t('模糊封面') : '', settings.appLockEnabled ? t('应用锁') : ''].filter(Boolean).join(' · '),
-    storage: t('缓存与本地数据'),
-    subscriptions: t(settings.subscriptionsEnabled === false ? '已关闭' : '自动检查'),
-    filter: t('屏蔽词'),
-    backup: '.parkbak · JSON',
-    about: 'HentaiPark · AGPL-3.0',
-  };
-
-  const groups: Array<{ title: string; items: Array<{ key: string; title: string; href: string }> }> = [
-    {
-      title: '使用',
-      items: ['appearance', 'reading', 'shortVideo', 'shelf', 'search'].map((key) => ({
-        key,
-        title: titles[key as Section],
-        href: '/settings?section=' + key,
-      })),
-    },
-    {
-      title: '连接与隐私',
-      items: ['network', 'privacy', 'subscriptions', 'filter'].map((key) => ({
-        key,
-        title: titles[key as Section],
-        href: '/settings?section=' + key,
-      })),
-    },
-    {
-      title: '数据',
-      items: [
-        { key: 'sites', title: '站点', href: '/sources' },
-        ...['storage', 'backup', 'about'].map((key) => ({
-          key,
-          title: titles[key as Section],
-          href: '/settings?section=' + key,
-        })),
-      ],
-    },
-  ];
 
   const field = (key: string, label: string, checked: boolean) => (
     <label className="settings-toggle">
@@ -391,16 +245,19 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         onChange={(event) =>
           key === 'ageConfirmed'
             ? setSettings((prior) => ({ ...prior, [key]: event.target.checked }))
-            : void immediateSetting(key, event.target.checked)
+            : void immediateSetting(key, event.target.checked, label)
         }
       />
     </label>
   );
 
   const saveButton = (
-    <button className="primary-link" disabled={busy || external} onClick={() => void save()}>
-      {t('保存设置')}
-    </button>
+    <div className="action-row">
+      <button className="primary-link" disabled={busy || external || !unsaved.includes(active)} onClick={() => void save()}>
+        {t('保存设置')}
+      </button>
+      {unsaved.includes(active) && <span>{t(titles[active])} · {t('尚未保存')}</span>}
+    </div>
   );
 
   let content: ReactNode;
@@ -434,29 +291,25 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           <label>
             {t('主题强调色')}
             <div className="action-row" style={{ margin: 0 }}>
-              {SEED_PRESETS.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  aria-label={hex}
-                  disabled={busy || external}
-                  onClick={() => void immediateSetting('seedColor', hexToSeedColor(hex))}
-                  style={{
-                    width: 30,
-                    height: 30,
-                    minWidth: 30,
-                    minHeight: 30,
-                    padding: 0,
-                    borderRadius: '50%',
-                    background: hex,
-                    border: seedColorToHex(settings.seedColor as number | string | undefined) === hex.toLowerCase() ? '3px solid var(--browse-text)' : '2px solid transparent',
-                  }}
-                />
-              ))}
+              {SEED_PRESETS.map((hex) => {
+                const selectedSwatch = (seedColorToHex(settings.seedColor as number | string | undefined) ?? '#c96442') === hex.toLowerCase();
+                return (
+                  <button
+                    key={hex}
+                    type="button"
+                    className="accent-swatch"
+                    aria-label={hex}
+                    aria-pressed={selectedSwatch}
+                    disabled={busy || external}
+                    onClick={() => void immediateSetting('seedColor', hexToSeedColor(hex))}
+                    style={{ background: hex }}
+                  />
+                );
+              })}
               <input
                 type="color"
                 aria-label={t('自定义强调色')}
-                value={seedColorToHex(settings.seedColor as number | string | undefined) ?? '#2f6fae'}
+                value={seedColorToHex(settings.seedColor as number | string | undefined) ?? '#c96442'}
                 disabled={busy || external}
                 onChange={(e) => void immediateSetting('seedColor', hexToSeedColor(e.target.value))}
                 style={{ width: 38, height: 34, padding: 2 }}
@@ -481,7 +334,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           </label>
 
           <PreferenceFields
-            keys={['gridColumns', 'albumColumns', 'albumCollapsed']}
+            keys={['gridColumns', 'previewColumns', 'homePreferLatest', 'albumColumns', 'albumCollapsed']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -537,26 +390,27 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               </label>
             </div>
           </details>
-          <details className="preference-settings-group">
-            <summary>{t('音视频播放')}</summary>
-            <div className="preference-group-fields">
-              <PreferenceFields
-                keys={['shortVideoPreloadCount', 'shortVideoRetainedCount', 'voiceBackgroundPlayback', 'playbackRate', 'danmakuArea']}
-                settings={settings}
-                onChange={(patch) => setSettings({ ...settings, ...patch })}
-              />
-            </div>
-          </details>
           {saveButton}
         </section>
       );
       break;
 
+    case 'tavern':
+      content = (
+        <section className="settings-panel">
+          <TavernConnectionEditor />
+        </section>
+      );
+      break;
+
+    case 'playback':
     case 'shortVideo':
       content = (
         <section className="settings-panel">
           <PreferenceFields
-            keys={['shortVideoPreloadCount', 'shortVideoRetainedCount', 'playbackRate', 'danmakuArea', 'voiceBackgroundPlayback']}
+            keys={active === 'shortVideo'
+              ? ['shortVideoPreloadCount', 'shortVideoRetainedCount']
+              : ['playbackRate', 'danmakuArea', 'voiceBackgroundPlayback']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -615,19 +469,20 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         <>
           <section className="settings-panel">
             <PreferenceFields
-              keys={['autoTranslateContent', 'tagDownloadReminders']}
+              keys={['autoTranslateContent', 'autoTranslateSearch', 'tagDownloadReminders']}
               settings={settings}
               onChange={(patch) =>
                 setSettings({ ...settings, ...patch,
-                  ...(patch.autoTranslateContent === true ? { contentTranslationEnabled: true } : {}),
+                  ...(patch.autoTranslateContent === true || patch.autoTranslateSearch === true ? { contentTranslationEnabled: true } : {}),
                   ...(patch.tagDownloadReminders === true ? { tagDownloadIgnoredSources: [] } : {}) })
               }
             />
+            <p>{t('按站点语言补充译词，无痕模式下暂停')}</p>
             <CollectionPreferences kind="languages" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
             <CollectionPreferences kind="sources" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
             {saveButton}
             {field('contentTranslationEnabled', '启用内容和多语言搜索翻译', settings.contentTranslationEnabled === true)}
-            <p>{t('手动翻译或启用自动翻译后，将相应文字发送至Google翻译服务；原文始终保留。')}</p>
+            <p>{t('手动或自动翻译时，文字会发送至 Google 翻译。若遇限流或连接故障，文字会发送至微软翻译。原文始终保留。')}</p>
           </section>
           <LanguageTools />
         </>
@@ -638,7 +493,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       content = (
         <section className="settings-panel">
           <PreferenceFields
-            keys={['dataSavingMode', 'imageConcurrency', 'cacheLimitMb', 'autoSourceUpdates']}
+            keys={['dataSavingMode', 'imageConcurrency', 'autoSourceUpdates']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -659,6 +514,22 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     case 'privacy':
       content = (
         <section className="settings-panel">
+          <label className="settings-toggle settings-incognito">
+            <span>
+              <strong>{t('无痕模式')}</strong>
+              <small>{t('暂停记录历史、阅读进度与已读状态')}</small>
+              <small>{t('暂停在线联想和自动联网检查。酒馆临时会话不会保存。')}</small>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={settings.incognito === true}
+              disabled={busy || external}
+              onChange={(event) => void immediateSetting('incognito', event.target.checked)}
+            />
+          </label>
+          {field('onlineSearchSuggestions', '在线搜索联想', settings.onlineSearchSuggestions === true)}
+          <p>{t('开启后，输入中的关键词、链接或编号会发送给本实例，并可能发送给站点。无痕模式下暂停。')}</p>
           {field('coverBlur', '模糊封面', settings.coverBlur === true)}
           {field('appLockEnabled', '启用应用锁', settings.appLockEnabled === true)}
           {settings.appLockEnabled === true && (
@@ -732,7 +603,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         <section className="settings-panel">
           {field('subscriptionsEnabled', '启用后台订阅检查', settings.subscriptionsEnabled !== false)}
           <RuntimeSettings settings={settings} onChange={setSettings} section="subscriptions" />
-          {field('notificationsEnabled', '页面内订阅更新通知', settings.notificationsEnabled === true)}
+          {field('notificationsEnabled', '订阅更新通知', settings.notificationsEnabled === true)}
           <div className="action-row">
             {saveButton}
             <a className="chip" href="/subscriptions" onClick={link}>
@@ -755,10 +626,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               onChange={(event) =>
                 setSettings({
                   ...settings,
-                  blockedWords: event.target.value
-                    .split('\n')
-                    .map((word) => word.trim())
-                    .filter(Boolean),
+                  blockedWords: event.target.value.replace(/\r\n?/g, '\n').split('\n'),
                 })
               }
             />
@@ -776,7 +644,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           <StorageControls />
           <MaintenanceStatus />
           <PreferenceFields
-            keys={['cacheLimitMb', 'dataSavingMode']}
+            keys={['cacheLimitMb']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -796,107 +664,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
           {saveButton}
-          <div className="backup-groups">
-            {backupGroups.map((group) => (
-              <details className="backup-group" key={group.title}>
-                <summary>
-                  <span>{t(group.title)}</span>
-                  <span className="backup-count">
-                    {group.keys.filter((key) => include.includes(key)).length} / {group.keys.length}
-                  </span>
-                </summary>
-                <fieldset className="backup-options">
-                  <legend className="sr-only">{t(group.title)}</legend>
-                  {group.keys.map((key) => (
-                    <label key={key}>
-                      <input
-                        type="checkbox"
-                        disabled={busy}
-                        checked={include.includes(key)}
-                        onChange={(event) =>
-                          setInclude((values) =>
-                            event.target.checked ? [...new Set([...values, key])] : values.filter((value) => value !== key),
-                          )
-                        }
-                      />
-                      {backupLabels[key]}
-                    </label>
-                  ))}
-                </fieldset>
-              </details>
-            ))}
-          </div>
-          <p className="muted">
-            {t('支持与 Android 客户端互通的 .parkbak 压缩备份及 Web JSON 备份。导出敏感分区前会确认明文凭据风险。')}
-          </p>
-          <div className="action-row">
-            <button className="primary-link" disabled={busy} onClick={() => void exportBackup('parkbak')}>
-              {t('导出 .parkbak 备份')}
-            </button>
-            <button className="secondary-link" disabled={busy} onClick={() => void exportBackup('json')}>
-              {t('导出 JSON 备份')}
-            </button>
-            <FilePicker
-              label={t('导入备份')}
-              accept=".parkbak,.json,application/json,application/gzip"
-              disabled={busy}
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) void importBackup(file);
-                event.target.value = '';
-              }}
-            />
-          </div>
-          {preview ? (
-            <section aria-label={t('备份合并预览')}>
-              <h3>{t('合并预览')}</h3>
-              <p>{t('确认时按服务端当时状态重新检查并合并；冲突保留较新记录，恢复的站点保持禁用。')}</p>
-              <div className="table-scroll" tabIndex={0} role="region" aria-label={t('备份合并预览')}>
-                <table className="backup-preview-table">
-                  <thead>
-                    <tr>
-                      <th>{t('分区')}</th>
-                      <th>{t('输入')}</th>
-                      <th>{t('新增')}</th>
-                      <th>{t('替换')}</th>
-                      <th>{t('保留')}</th>
-                      <th>{t('冲突')}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {Object.entries(preview.partitions).map(([name, row]) => (
-                      <tr key={name}>
-                        <th scope="row">{backupLabels[name] ?? name}</th>
-                        <td>{row.incoming}</td>
-                        <td>{row.added}</td>
-                        <td>{row.replaced}</td>
-                        <td>{row.retained}</td>
-                        <td>{row.conflicts}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div className="action-row">
-                <button className="primary-link" disabled={busy} onClick={() => void confirmImport()}>
-                  {t('确认合并备份')}
-                </button>
-                <button
-                  className="chip"
-                  disabled={busy}
-                  onClick={() => {
-                    setPendingBackup(undefined);
-                    setPendingParkbakFile(undefined);
-                    setPreview(undefined);
-                    setBackupMessage(t('已取消导入，当前数据未改变。'));
-                  }}
-                >
-                  {t('取消导入')}
-                </button>
-              </div>
-            </section>
-          ) : null}
-          {backupMessage ? <p role="status">{backupMessage}</p> : null}
+          <BackupControls draft={backupDraft} busy={busy} setBusy={setBusy} onImported={() => setExternal(true)} />
         </section>
       );
       break;
@@ -926,9 +694,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   }
 
   return (
-    <div className={'settings-layout ' + (section ? 'settings-detail' : 'settings-root')}>
+    <div ref={layout} className={'settings-layout ' + (section ? 'settings-detail' : 'settings-root')}>
       <StateView loading={state.loading} error={state.error} empty={false}>
-        {state.data ? (
+        {state.data && version !== undefined ? (
           <>
             {external || saveMessage ? (
               <div className="settings-feedback-region">
@@ -947,48 +715,8 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
                 ) : null}
               </div>
             ) : null}
-            <aside className="settings-index" aria-label={t('设置分组')}>
-              {section ? <h2>{t('设置')}</h2> : <PageHeader title={t('我的')} />}
-              <label className="settings-toggle settings-incognito">
-                <span>
-                  <strong>{t('无痕模式')}</strong>
-                  <small>{t('暂停记录历史、阅读进度与已读状态')}</small>
-                </span>
-                <input
-                  type="checkbox"
-                  role="switch"
-                  checked={settings.incognito === true}
-                  disabled={busy || external}
-                  onChange={(event) => void immediateSetting('incognito', event.target.checked)}
-                />
-              </label>
-              {groups.map((group) => (
-                <section className="settings-index-group" key={group.title}>
-                  <h2>{t(group.title)}</h2>
-                  {group.items.map((item) => (
-                    <a
-                      className={'settings-index-link ' + (item.key === active ? 'active' : '')}
-                      aria-current={section && item.key === active ? 'page' : undefined}
-                      key={item.key}
-                      href={item.href}
-                      onClick={link}
-                    >
-                      <span>
-                        <strong>{t(item.title)}</strong>
-                        {summary[item.key] ? <small>{summary[item.key]}</small> : null}
-                      </span>
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-                        <path d="m9 5 7 7-7 7" />
-                      </svg>
-                    </a>
-                  ))}
-                </section>
-              ))}
-            </aside>
+          <SettingsIndex unsaved={unsaved} section={section} active={active} settings={settings} link={link} />
             <div className="settings-section-content">
-              <a className="settings-back" href="/settings" onClick={link}>
-                {t('设置')}
-              </a>
               {section ? <PageHeader title={t(titles[active])} /> : <h2>{t(titles[active])}</h2>}
               {content}
             </div>

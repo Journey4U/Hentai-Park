@@ -1,4 +1,5 @@
 mod library;
+mod suggestions;
 use axum::{
     extract::{DefaultBodyLimit, Request as HttpRequest, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -26,6 +27,7 @@ struct App {
     db: Arc<Ledger>,
     downloads: PathBuf,
     wake: watch::Sender<()>,
+    dictionaries: Arc<suggestions::Dictionaries>,
     credential_hash: [u8; 32],
 }
 
@@ -64,12 +66,18 @@ async fn authenticate(State(app): State<App>, request: HttpRequest, next: Next) 
     };
     // 提取器默认将 JSON 错值、路径参数原文放进纯文本响应。业务错误已使用固定 JSON 契约。
     if response.status().is_client_error()
-        && response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/plain"))
     {
         *response.body_mut() = axum::body::Body::from(r#"{"error":{"code":"BAD_REQUEST"}}"#);
         response.headers_mut().remove(header::CONTENT_LENGTH);
-        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
     }
     response
         .headers_mut()
@@ -234,6 +242,7 @@ async fn serve() -> Result<(), &'static str> {
         db: Arc::new(db),
         downloads,
         wake: watch::channel(()).0,
+        dictionaries: Arc::default(),
         credential_hash: Sha256::digest(credential).into(),
     };
     let app = Router::new()
@@ -241,6 +250,7 @@ async fn serve() -> Result<(), &'static str> {
         .route("/api/v1/progress/page", post(turn_page))
         .route("/api/v1/progress/position", post(position))
         .route("/api/v1/history", post(history))
+        .route("/api/v1/tags/suggestions", post(suggestions::lookup))
         .route("/api/v1/library/works", get(library::works))
         .route(
             "/api/v1/tavern/assets/{id}/revisions",

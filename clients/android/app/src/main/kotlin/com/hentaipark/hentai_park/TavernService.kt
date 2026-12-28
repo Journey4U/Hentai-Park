@@ -2,15 +2,10 @@ package com.hentaipark.hentai_park
 
 import android.content.Context
 import android.util.AtomicFile
-import com.it_nomads.fluttersecurestorage.FlutterSecureStorage
-import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig
-import com.it_nomads.fluttersecurestorage.SecurePreferencesCallback
 import java.io.File
 import java.io.FileNotFoundException
 import java.net.URI
 import java.util.UUID
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
@@ -27,13 +22,6 @@ internal object TavernService {
         file(context).openRead().bufferedReader().use { JSONObject(it.readText()) }
     } catch (_:FileNotFoundException) { JSONObject() }
     suspend fun config(context:Context)=withContext(Dispatchers.IO) { configLock.withLock { read(context) } }
-    private suspend fun vault(context:Context):FlutterSecureStorage = suspendCancellableCoroutine { continuation->
-        val backend=FlutterSecureStorage(context.applicationContext)
-        backend.initialize(FlutterSecureStorageConfig(mapOf("resetOnError" to false)),object: SecurePreferencesCallback<Void> {
-            override fun onSuccess(result:Void?) { continuation.resume(backend) }
-            override fun onError(error:Exception) { continuation.resumeWithException(error) }
-        })
-    }
     private fun validateBase(base:String) {
         val uri=URI(base)
         require(base.length<=2048 && !uri.host.isNullOrBlank() && uri.userInfo==null && uri.query==null && uri.fragment==null)
@@ -90,7 +78,7 @@ internal object TavernService {
             }
         } }
         require(key.isEmpty() || base.startsWith("https://") && key.length<=4096 && key.none {it.code<32 || it.code==127})
-        return sourceCall(context,prefs.proxy) { service,request -> service.tavernModels(base,key,request) }
+        return sourceCall(context) { service,request -> service.tavernModels(base,key,request) }
     }
     suspend fun generate(context:Context,prefs:ReaderPreferences,messages:JSONArray,receive:suspend (String)->Unit)=coroutineScope {
         val (config,key)=withContext(Dispatchers.IO) {configLock.withLock {
@@ -107,7 +95,7 @@ internal object TavernService {
         val consumer=launch {for(text in deltas) receive(text)}
         try {
             withContext(Dispatchers.IO) {
-                AndroidSources.get(context,prefs.proxy).generateTavern(config.getString("baseUrl"),config.getString("model"),key,
+                AndroidSources.get(context).generateTavern(config.getString("baseUrl"),config.getString("model"),key,
                     messages.toString(),config.optDouble("temperature",0.7),config.optInt("maxTokens",4096).toUInt(),request,
                     object:TavernOutput {override fun delta(text:String) {deltas.trySend(text)} })
             }

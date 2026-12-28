@@ -117,14 +117,13 @@ internal suspend fun deliverLibraryUpdates(context:Context,result:JSONObject)=wi
 }
 internal suspend fun checkAutomaticUpdates(context: Context, store: ProgressStore) {
     val cfg = withContext(Dispatchers.IO) { updateSettings(context) }
-    if (!cfg.optBoolean("adultConfirmed")) return
-    val proxy = cfg.optString("proxy")
+    if (!cfg.optBoolean("adultConfirmed") || cfg.optBoolean("incognito")) return
     if (cfg.optInt("subscriptionUpdateHours", 6) > 0) {
-        sourceCall(context, proxy) { service, request -> service.checkSubscriptions(store, false, request) }
+        sourceCall(context) { service, request -> service.checkSubscriptions(store, false, request) }
     }
     deliverSubscriptionUpdates(context, store)
-    if (cfg.optInt("libraryUpdateHours", 0) > 0) {
-        val result = sourceCall(context, proxy) { service, request -> service.checkFavorites(store, null, downloadDirectory(context,cfg.optString("downloadDirectory")), false, request) }
+    if (cfg.optInt("libraryUpdateHours", 0) > 0 && !withContext(Dispatchers.IO) { updateSettings(context).optBoolean("incognito") }) {
+        val result = sourceCall(context) { service, request -> service.checkFavorites(store, null, downloadDirectory(context,cfg.optString("downloadDirectory")), false, request) }
         val outcome=JSONObject(result)
         UnseenLibraryUpdates.add(outcome.optInt("chapters"))
         deliverLibraryUpdates(context,outcome)
@@ -140,8 +139,9 @@ class LibraryUpdateJob : JobService() {
                 withContext(Dispatchers.IO) { openLibrary(this@LibraryUpdateJob).use { store ->
                     if (params.jobId == SUBSCRIPTION_CHECK_JOB) {
                         val settings = updateSettings(this@LibraryUpdateJob)
-                        if (settings.optBoolean("adultConfirmed")) {
-                            sourceCall(this@LibraryUpdateJob,settings.optString("proxy")) { service,request ->
+                        // 新增订阅后的基线检查由系统自动执行，用户未单独发起检查。
+                        if (settings.optBoolean("adultConfirmed") && !settings.optBoolean("incognito")) {
+                            sourceCall(this@LibraryUpdateJob) { service,request ->
                                 service.checkSubscriptions(store,true,request)
                             }
                             deliverSubscriptionUpdates(this@LibraryUpdateJob,store)

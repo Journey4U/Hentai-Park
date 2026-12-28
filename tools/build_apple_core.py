@@ -43,7 +43,18 @@ def source_resources(destination):
         target = destination / 'tag_translations' / pack.parent.name / pack.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(pack, target)
+    terms = destination / 'worldbook_terms'
+    terms.mkdir()
+    for locale in ('ar','en','es','ja','ko','ru','zh-Hans','zh-Hant'):
+        shutil.copyfile(ROOT / 'assets/worldbook_terms' / (locale + '.json'), terms / (locale + '.json'))
     run('node', 'clients/web/scripts/build-polyfills.mjs', destination / 'park_polyfills.js')
+
+
+def book_resources(destination):
+    destination.mkdir(parents=True)
+    for index in range(6):
+        name = f'park_book_{index}.png'
+        shutil.copyfile(ROOT / 'assets/book-art/drawable-nodpi' / name, destination / name)
 
 
 def verify_resources(resources, bundled):
@@ -95,6 +106,8 @@ def build(stage):
     (package / 'Generated').mkdir()
     resources = package / 'Generated/ParkSources'
     source_resources(resources)
+    book_art = package / 'Generated/drawable-nodpi'
+    book_resources(book_art)
     version_file = package / 'Generated/BuildVersion.xcconfig'
     version_file.write_text(apple_identity(), encoding='utf8', newline='\n')
     shutil.copytree(APPLE / 'App', package / 'App')
@@ -113,8 +126,9 @@ def build(stage):
             'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGN_ENTITLEMENTS=', 'build', cwd=package)
         app = derived / 'Build/Products' / product_directory / 'HentaiPark.app'
         contents = app / 'Contents' if platform == 'macOS' else app
-        bundled = (contents / 'Resources' if platform == 'macOS' else contents) / 'ParkSources'
-        verify_resources(resources, bundled)
+        bundled = contents / 'Resources' if platform == 'macOS' else contents
+        verify_resources(resources, bundled / resources.name)
+        verify_resources(book_art, bundled / book_art.name)
         with (contents / 'Info.plist').open('rb') as info:
             metadata = plistlib.load(info)
         if (metadata['DTPlatformName'] != sdk or metadata['CFBundleIdentifier'] != 'com.hentaipark.hentaiPark'
@@ -127,7 +141,7 @@ def build(stage):
     previous = []
     installed = []
     try:
-        for candidate in (output, swift, version_file, resources):
+        for candidate in (output, swift, version_file, resources, book_art):
             destination = APPLE / candidate.relative_to(package)
             if destination.exists():
                 backup = stage / ('previous-' + candidate.name)
